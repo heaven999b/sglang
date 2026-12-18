@@ -1163,6 +1163,29 @@ def test_prefill_start_bootstraps_when_prefill_schedules_the_request():
         waves(0.05, None)
 
 
+def test_prefill_start_sends_a_cached_prefix_with_the_first_chunk():
+    # 256 tokens are cached and known when the batch starts at 0.25 s.
+    chunks = [PrefillChunk(0.25, 256), PrefillChunk(1.0, 512), PrefillChunk(2.0, 768)]
+
+    def waves(policy):
+        options = resolve_wave_options({}, **LAYOUT, decode_allocation_policy=policy)
+        return [
+            (wave.emit, wave.tokens)
+            for wave in waves_from_chunks(
+                chunks,
+                req_id="r",
+                created_time=0.0,
+                input_length=768,
+                options=options,
+                prefill_start=0.25,
+            )
+        ]
+
+    assert waves("early") == [(0.25, 256), (1.0, 256), (2.0, 256)]
+    # Decode is asked to allocate only once the batch has been scheduled.
+    assert waves("prefill_start") == [(1.0, 512), (2.0, 256)]
+
+
 def test_unknown_allocation_policy_is_rejected():
     with pytest.raises(ValueError, match="decode allocation policy"):
         resolve_wave_options(
@@ -1364,7 +1387,9 @@ def test_an_allocation_on_time_never_delays_the_plan(monkeypatch, policy):
                 "input_length": 512,
                 "last_event_time": end,
                 "kv_prefill_chunks": [
-                    {"t": first, "extend_end": 256},
+                    # A cached prefix may leave before the first forward.
+                    *([{"t": start, "extend_end": 256}] if rng.random() < 0.5 else []),
+                    {"t": first, "extend_end": 256 if rng.random() < 0.5 else 384},
                     {"t": end, "extend_end": 512},
                 ],
             }
@@ -1377,8 +1402,10 @@ def test_an_allocation_on_time_never_delays_the_plan(monkeypatch, policy):
             "chunked_prefill": rng.random() < 0.8,
         }
         params = _decode_inputs(monkeypatch, policy, True, config, stats)
-        arrival = _arrival(params, 0.0)
-        assert arrival <= params["kv_xfer_visible_s"] + 1e-9, (policy, stats, config)
+        # An idle decode wakes 1 us after the arrival it jumps to.
+        for waited in (0.0, 1e-6):
+            late = _arrival(params, waited) - params["kv_xfer_visible_s"]
+            assert late <= waited + 1e-9, (policy, stats, config)
 
 
 def _arrival(params, waited):
