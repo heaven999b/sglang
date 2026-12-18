@@ -5,6 +5,8 @@ The example assets are organized by purpose:
 - `sim_configs/`: standalone AISimulate SOL, AISimulate SILICON, ML, and replay simulator configs;
 - `assets/`: the small illustrative ML model, replay table, and test tokenizer;
 - `workloads/`: ShareGPT and timestamped simulator/Autobench workload examples;
+- [`tuning_harness/`](tuning_harness/README.md): searches PD settings for multi-turn
+  agent sessions and gates a winner on paired hardware runs.
 
 The ML model is an illustrative constant-latency sklearn model, not a calibrated
 hardware predictor. Rebuild it and the tokenizer with:

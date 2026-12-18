@@ -1,0 +1,33 @@
+{
+  "model_path": "../../../test/assets/qwen3-8b",
+  "sim_config": "simulator.json",
+  "server_args": {
+    "tp_size": 2,
+    "device": "cpu",
+    "page_size": 64,
+    "context_length": 16384
+  },
+  "prefill_server_args": {"max_total_tokens": 131072},
+  "decode_server_args": {
+    "max_total_tokens": 49152,
+    "disaggregation_decode_retraction_backup": "cpu_tensor"
+  },
+  "workload": {
+    "sessions": 12,
+    "arrival_rate": 6.0,
+    "projects": 4,
+    "shared_prefix_tokens": 3072,
+    "min_turns": 2,
+    "max_turns": 6,
+    "prompt_tokens_median": 800,
+    "output_tokens_median": 120,
+    "tool_s_median": 1.5,
+    "max_context_tokens": 16000
+  },
+  "space": {
+    "decode_allocation_policy": ["early", "prefill_start", "prefill_complete"],
+    "chunked_prefill_size": [1024, 4096],
+    "pd_ratio": ["1P1D"]
+  },
+  "slo": {"ttft_s": 2.0, "tpot_s": 0.02}
+}
