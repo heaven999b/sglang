@@ -1,5 +1,6 @@
 import heapq
 import importlib
+import itertools
 import json
 import time
 from copy import copy
@@ -127,7 +128,8 @@ class ReqDispatcher:
         self.immediate_release_requests = []
         self.future_queue: list[
             tuple[float, int, Any]
-        ] = []  # tuple(created time, salt, request)
+        ] = []  # tuple(created time, receive order, request)
+        self._receive_order = itertools.count()
         self.offline_recv_all_requests = False
         self.profile_active = False
 
@@ -187,7 +189,8 @@ class ReqDispatcher:
                     (
                         sim_params.get("queue_start")
                         or self.simulation_created_time_s(sim_params),
-                        time.time_ns(),  # The request is not comparable, so add the salt to avoid comparison.
+                        # Requests are not comparable; clock ticks can repeat.
+                        next(self._receive_order),
                         req,
                     )
                 )
