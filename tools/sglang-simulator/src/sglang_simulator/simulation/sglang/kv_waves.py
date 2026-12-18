@@ -165,6 +165,7 @@ def waves_from_chunks(
     if options.decode_allocation_policy == "prefill_start":
         if prefill_start is None:
             raise ValueError(f"Request {req_id!r} has no prefill start time")
+        chunks = _after_first_batch_starts(chunks, prefill_start)
         bootstrap_start = prefill_start
     elif options.decode_allocation_policy == "prefill_complete":
         # Prefill signals readiness after its final chunk; Decode then allocates
@@ -179,6 +180,16 @@ def waves_from_chunks(
         input_length=input_length,
         options=options,
     )
+
+
+def _after_first_batch_starts(
+    chunks: Sequence[PrefillChunk], prefill_start: float
+) -> list[PrefillChunk]:
+    """Drop the cached prefix sent ahead of the first batch, which then joins the
+    next send: ``prefill_start`` asks Decode to allocate only once that batch has
+    been scheduled, so Decode has no destination for it yet.
+    """
+    return [c for c in chunks[:-1] if c.t > prefill_start] + list(chunks[-1:])
 
 
 def _waves_after_bootstrap(
@@ -245,6 +256,7 @@ def late_bootstrap(
             done = max(done, wave.emit) + estimator.est_service_dur(wave.nbytes)
         return done
 
+    chunks = _after_first_batch_starts(chunks, prefill_start)
     on_time = prefill_start + options.bootstrap_alpha_s
     delay = max(0.0, planned.last_done - arrival(chunks, on_time))
     prefill_end = chunks[-1].t

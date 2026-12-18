@@ -635,7 +635,7 @@ The run has two passes with a transfer step between them:
    sent, so each request becomes one send of its whole prompt,
    `bootstrap_alpha_s` after its prefill ends. `prefill_start` sends chunks as
    `early` does, but its bootstrap begins when prefill first schedules the
-   request.
+   request, so a cached prefix leaves with the first chunk, not ahead of it.
 3. The decode pass starts each request at the end of its own prefill, or when
    decode may reserve its KV (see below), and holds it in the transfer queue
    until the part of the transfer that prefill did not hide has elapsed. Under
