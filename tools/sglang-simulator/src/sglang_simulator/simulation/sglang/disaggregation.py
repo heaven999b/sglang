@@ -5,6 +5,7 @@ clock. In BLOCKING the Prefill bootstrap server times each send and the Decode
 bootstrap server reports concurrent arrivals from all Prefills.
 """
 
+import json
 import math
 import os
 import struct
@@ -769,8 +770,8 @@ class C_DecodeTransferQueueHook(BaseHook):
                     arrival = next(
                         (
                             created + step_arrival
-                            for latest, step_arrival in simulation.get(
-                                "kv_xfer_late_steps", ()
+                            for latest, step_arrival in json.loads(
+                                simulation.get("kv_xfer_late_steps", "[]")
                             )
                             if now - created <= latest
                         ),

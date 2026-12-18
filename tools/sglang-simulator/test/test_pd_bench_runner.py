@@ -765,7 +765,7 @@ def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
 
 # The planned handoff ends 5 s after the decode-pass arrival (created_time 0).
 _LATE_STEPS = {
-    "kv_xfer_late_steps": [(1.0, 5.0), (4.0, 6.0)],
+    "kv_xfer_late_steps": "[[1.0, 5.0], [4.0, 6.0]]",
     "kv_xfer_after_alloc_s": 2.0,
 }
 
@@ -1284,6 +1284,10 @@ def _decode_inputs(monkeypatch, policy, reservation, kv_config, stats=None):
     runner.annotate_kv_transfers(dataset, [LAYOUT])
     ready, missing = runner.carry_prefill_end_to_decode(dataset)
     assert (len(ready), missing) == (1, [])
+    # The scheduler receives these inside custom_params, which SGLang validates.
+    from sglang.srt.sampling.sampling_params import validate_custom_params
+
+    validate_custom_params({"simulation": req.custom_params})
     return req.custom_params
 
 
@@ -1310,7 +1314,9 @@ def test_decode_starts_when_the_policy_lets_it_reserve_kv(
     if steps is None:
         assert "kv_xfer_late_steps" not in params
     else:
-        assert params["kv_xfer_late_steps"] == [pytest.approx(step) for step in steps]
+        assert json.loads(params["kv_xfer_late_steps"]) == [
+            pytest.approx(list(step)) for step in steps
+        ]
     if after_alloc is None:
         assert "kv_xfer_after_alloc_s" not in params
     else:
@@ -1321,9 +1327,9 @@ def test_reservation_scales_only_the_transfer_waits(monkeypatch):
     config = {"bandwidth_gbps": 1e-6, "visible_scale": 0.5, "bootstrap_alpha_s": 0.1}
     start = _decode_inputs(monkeypatch, "prefill_start", True, config)
     assert start["kv_xfer_visible_s"] == pytest.approx(0.75 + 0.5 * 0.524)
-    assert start["kv_xfer_late_steps"] == [
-        pytest.approx((0.15, 0.75 + 0.5 * 0.524)),
-        pytest.approx((0.65, 0.75 + 0.5 * 1.024)),
+    assert json.loads(start["kv_xfer_late_steps"]) == [
+        pytest.approx([0.15, 0.75 + 0.5 * 0.524]),
+        pytest.approx([0.65, 0.75 + 0.5 * 1.024]),
     ]
     assert start["kv_xfer_after_alloc_s"] == pytest.approx(0.5 * (0.1 + 1.024))
     early = _decode_inputs(monkeypatch, "early", True, config)
@@ -1377,7 +1383,7 @@ def test_an_allocation_on_time_never_delays_the_plan(monkeypatch, policy):
 
 def _arrival(params, waited):
     """Decode's gate: the arrival if Decode allocates ``waited`` s after its start."""
-    for latest, arrival in params.get("kv_xfer_late_steps", ()):
+    for latest, arrival in json.loads(params.get("kv_xfer_late_steps", "[]")):
         if waited <= latest:
             return arrival
     return waited + params.get("kv_xfer_after_alloc_s", 0.0)
@@ -1684,7 +1690,7 @@ def test_decode_requests_forward_the_transfer_waits(monkeypatch):
         custom_params={
             "created_time": 2.0,
             "kv_xfer_visible_s": 0.5,
-            "kv_xfer_late_steps": [(0.1, 0.6)],
+            "kv_xfer_late_steps": "[[0.1, 0.6]]",
             "kv_xfer_after_alloc_s": 0.25,
         },
     )
@@ -1693,7 +1699,7 @@ def test_decode_requests_forward_the_transfer_waits(monkeypatch):
         "total_request": 1,
         "created_time": 2.0,
         "kv_xfer_visible_s": 0.5,
-        "kv_xfer_late_steps": [(0.1, 0.6)],
+        "kv_xfer_late_steps": "[[0.1, 0.6]]",
         "kv_xfer_after_alloc_s": 0.25,
     }
 
