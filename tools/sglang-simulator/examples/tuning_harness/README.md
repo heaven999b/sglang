@@ -62,7 +62,8 @@ more reruns; `max_rounds` (default 100) bounds them.
 ## Gate
 
 Run baseline (A) and candidate (B) on real GPUs back to back, alternating the
-order, and write down one number per run. The harness does not launch servers.
+order, and write down one number per run: any metric that `search` records in the
+ledger. The harness does not launch servers.
 
 ```json
 {

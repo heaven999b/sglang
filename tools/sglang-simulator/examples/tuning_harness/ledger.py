@@ -24,7 +24,11 @@ def tree_hash(path: Path) -> str:
     """Hash a file, or every file below a directory with its relative name."""
     if path.is_file():
         return file_hash(path)
-    files = sorted(item for item in path.rglob("*") if item.is_file())
+    files = sorted(
+        Path(folder, name)
+        for folder, _, names in os.walk(path, followlinks=True)
+        for name in names
+    )
     return stable_hash([[str(f.relative_to(path)), file_hash(f)] for f in files])
 
 

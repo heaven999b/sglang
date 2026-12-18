@@ -54,9 +54,11 @@ def load_measurements(path: Path) -> dict:
         ("min_gain", "alpha"),
     )
     higher, metric = data["higher_is_better"], data["metric"]
+    if metric not in HIGHER_IS_BETTER:
+        raise ValueError(f"{path}: metric must be one of {sorted(HIGHER_IS_BETTER)}")
     if type(higher) is not bool:
         raise ValueError(f"{path}: higher_is_better must be true or false")
-    if HIGHER_IS_BETTER.get(metric, higher) is not higher:
+    if HIGHER_IS_BETTER[metric] is not higher:
         raise ValueError(f"{path}: higher_is_better is wrong for {metric}")
     return data
 
@@ -234,6 +236,8 @@ def gate(measurements_path: Path, ledger_path: Path | None) -> int:
         alpha=data.get("alpha", 0.05),
     )
     arms = {name: Candidate(**data[name]) for name in ("baseline", "candidate")}
+    if arms["baseline"] == arms["candidate"]:
+        raise ValueError(f"{measurements_path}: baseline and candidate are the same")
     record = {
         "kind": "gate",
         "created_at": _now(),

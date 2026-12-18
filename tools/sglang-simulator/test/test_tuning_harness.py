@@ -435,6 +435,16 @@ def test_simulator_files_are_hashed_where_the_simulator_finds_them(
         changed.write_text("new")
         assert hashes()[name] != before[name]
         changed.write_text(original)
+    # A table below a linked directory is loaded, so it counts too.
+    linked = tmp_path / "elsewhere"
+    linked.mkdir()
+    (linked / "b200.txt").write_text("linked")
+    (tmp_path / "a" / "silicon" / "link").symlink_to(linked)
+    with_link = hashes()
+    assert with_link["silicon"] != before["silicon"]
+    (linked / "b200.txt").write_text("changed")
+    assert hashes()["silicon"] != with_link["silicon"]
+
     config["kv_transfer_config"] = {"network_profiles": {"lan": {"alpha_us": 1}}}
     config["predictor"]["database_path"] = "gone.json"
     with pytest.raises(ValueError, match="missing file: gone.json"):
@@ -470,6 +480,8 @@ def test_settings_that_break_comparisons_are_rejected():
     check_inputs(good, {"tp_size": 2})
     with pytest.raises(ValueError, match="ignore_cpu_overhead"):
         check_inputs({**good, "scheduler": {}})
+    with pytest.raises(ValueError, match="ignore_cpu_overhead"):
+        check_inputs({**good, "scheduler": {"ignore_cpu_overhead": "false"}})
     with pytest.raises(ValueError, match="kv_transfer_config"):
         check_inputs({**good, "kv_transfer_config": {}})
     with pytest.raises(ValueError, match="output_length"):
@@ -631,6 +643,8 @@ def test_gate_command_compares_with_the_ledger(tmp_path, capsys):
         ({"min_gian": 0.02}, r"unknown fields \['min_gian'\]"),
         ({"higher_is_better": "false"}, "must be true or false"),
         ({"metric": "p90_ttft_s"}, "wrong for p90_ttft_s"),
+        ({"metric": "p90_ttft"}, "metric must be one of"),
+        ({}, "baseline and candidate are the same"),
     ],
 )
 def test_gate_rejects_measurements_it_could_misread(tmp_path, fields, message):
@@ -644,7 +658,7 @@ def test_gate_rejects_measurements_it_could_misread(tmp_path, fields, message):
     }
     path.write_text(json.dumps({**data, **fields}))
     with pytest.raises(ValueError, match=message):
-        cli.load_measurements(path)
+        cli.gate(path, None)
 
 
 def test_every_recorded_metric_has_a_direction():

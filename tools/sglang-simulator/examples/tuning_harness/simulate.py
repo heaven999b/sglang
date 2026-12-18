@@ -39,7 +39,7 @@ class SimulationFailed(RuntimeError):
 
 def check_inputs(sim_config: dict, *server_args: dict) -> None:
     """Reject settings under which candidates could not be compared."""
-    if not (sim_config.get("scheduler") or {}).get("ignore_cpu_overhead"):
+    if (sim_config.get("scheduler") or {}).get("ignore_cpu_overhead") is not True:
         raise ValueError(
             "Set scheduler.ignore_cpu_overhead in the simulator config: the "
             "closed-loop replay needs runs that repeat exactly"
