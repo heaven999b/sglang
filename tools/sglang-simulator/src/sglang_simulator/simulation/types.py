@@ -119,6 +119,10 @@ class RequestStats:
     kv_xfer_send_s: float = 0.0
     kv_xfer_wave_tokens: list = field(default_factory=list)
     decode_first_token_wait: float = 0.0
+    # Decode pass only: the wait until Decode reserved the request's KV, and how
+    # long that KV then sat reserved before Decode ran the request.
+    decode_alloc_wait_s: Optional[float] = None
+    decode_kv_idle_s: Optional[float] = None
     prefill_instance: int = 0
     decode_instance: int = 0
 

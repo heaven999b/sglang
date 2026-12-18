@@ -5,7 +5,8 @@ every request survives both passes, that its chunked prefill becomes one KV wave
 per chunk with a Prefill prefix hit sent ahead of them, and that the decode pass
 starts at the end of its own prefill rather than at the request's arrival. Under
 the prefill_complete allocation policy, each prompt is instead one KV wave sent
-after its prefill.
+after its prefill. With model_decode_reservation, decode starts each request when
+its policy lets it reserve KV.
 """
 
 import json
@@ -291,3 +292,68 @@ def test_pd_prefill_complete_sends_each_prompt_once_after_prefill(sim_config, tm
             assert decode[rid]["created_time"] > arrival
     finally:
         runner.shutdown()
+
+
+def test_pd_decode_reservation_separates_the_allocation_policies(sim_config, tmp_path):
+    """Eight requests at once on a decode instance that holds about five prompts."""
+    from benchmark.simulator.pd_bench_runner import (
+        PDDisaggBenchmarkRunner,
+        RecordedPDRouter,
+    )
+
+    count = 8
+    runs = {}
+    for policy in ("early", "prefill_start", "prefill_complete"):
+        runner = PDDisaggBenchmarkRunner(
+            [_server_args("prefill", 0, policy)],
+            [_server_args("decode", 0, policy)],
+            output_dir=str(tmp_path / policy),
+            router=RecordedPDRouter({f"pd-{i}": (0, 0) for i in range(count)}),
+            model_decode_reservation=True,
+        )
+        try:
+            dataset = _dataset(count, output_length=4)
+            for req in dataset:
+                req.custom_params["created_time"] = 0.0
+            metrics = runner.benchmark(
+                BenchmarkConfig(ignore_request_timestamp=False), dataset
+            )
+            runs[policy] = (
+                metrics,
+                {stat["rid"]: stat for stat in runner.get_prefill_request_stats()},
+                {stat["rid"]: stat for stat in runner.get_decode_request_stats()},
+                {stat["rid"]: stat for stat in runner.get_request_stats()},
+            )
+        finally:
+            runner.shutdown()
+
+    start_key = {
+        "early": "created_time",
+        "prefill_start": "queue_end",
+        "prefill_complete": "last_event_time",
+    }
+    reference = runs["early"][1]
+    for policy, (metrics, prefill, decode, combined) in runs.items():
+        assert metrics["completed"] == metrics["paired_requests"] == count
+        for rid, stat in combined.items():
+            # The policy changes nothing before decode, so prefill is the same.
+            for key in ("queue_end", "last_event_time"):
+                assert prefill[rid][key] == pytest.approx(reference[rid][key])
+            assert decode[rid]["created_time"] == pytest.approx(
+                prefill[rid][start_key[policy]]
+            )
+            # Decode never runs a request before its prefill and KV are done.
+            ready = prefill[rid]["last_event_time"] + stat["kv_xfer_visible_s"]
+            assert decode[rid]["queue_end"] >= ready - 1e-9
+            # The merged client timeline ends when decode's does.
+            assert stat["last_event_time"] == pytest.approx(
+                decode[rid]["last_event_time"]
+            )
+            assert min(stat["gen_token_latencies"]) >= 0
+            assert stat["decode_kv_idle_s"] >= stat["kv_xfer_visible_s"] - 1e-9
+    # Reserving later leaves less decode KV idle.
+    idle = {name: run[0]["decode_kv_idle_token_s"] for name, run in runs.items()}
+    assert idle["early"] > idle["prefill_start"] > idle["prefill_complete"] > 0
+    # Decode cannot hold every prompt, so early makes some requests wait for KV.
+    waits = [stat["decode_alloc_wait_s"] for stat in runs["early"][3].values()]
+    assert min(waits) == 0 and max(waits) > 0

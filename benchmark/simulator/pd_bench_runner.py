@@ -214,7 +214,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     The instances never exchange KV cache. Each request is routed to one
     prefill and one decode instance. The workload runs twice: once on the
     prefill instances, then once on the decode instances with each request's
-    clock moved to the moment its own prefill finished. Transfer time is
+    clock moved to the moment its own prefill finished, or to the moment decode
+    may reserve its KV with ``model_decode_reservation``. Transfer time is
     modelled between the two passes from prefill statistics alone, so the
     instances need no live coordination; instances of the same role run
     concurrently.
@@ -225,6 +226,12 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
 
     Every instance must share one ``disaggregation_decode_allocation_policy``,
     as SGLang requires; it decides how prefill's chunks become KV sends.
+
+    By default decode holds no KV for a request whose prefill has not finished.
+    ``model_decode_reservation=True`` also charges that reservation: decode
+    admits a request at its arrival under ``early``, when prefill first
+    schedules it under ``prefill_start``, and at its prefill end under
+    ``prefill_complete``. Policies are only comparable with it on.
     """
 
     def __init__(
@@ -235,6 +242,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         seed: int = 0,
         router: Optional[PDRouter] = None,
         routing_rounds: int = 2,
+        model_decode_reservation: bool = False,
     ):
         validate_pd_simulation_mode()
         if routing_rounds < 1:
@@ -244,14 +252,35 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         self.decode_allocation_policy = _shared_allocation_policy(
             prefill_args + decode_args
         )
-        if self.decode_allocation_policy == "prefill_complete":
+        self.model_decode_reservation = model_decode_reservation
+        policy = self.decode_allocation_policy
+        if policy == "prefill_start" and not model_decode_reservation:
+            raise ValueError(
+                "prefill_start only changes when decode reserves KV; run it with "
+                "model_decode_reservation=True"
+            )
+        if policy == "early" and model_decode_reservation:
+            if any(
+                getattr(args, "optimistic_prefill_attempts", 0) for args in prefill_args
+            ):
+                raise ValueError(
+                    "model_decode_reservation does not model optimistic prefill "
+                    "under the early policy"
+                )
+        if policy != "early":
             for args in decode_args:
-                _check_prefill_complete_decode(args)
+                _check_deferred_decode(args, policy)
             # SGLang defers allocation only over Mooncake or NIXL, but simulated
             # decode runs on the fake transport. This runner models the deferral
             # (KV plan and Decode transfer gate), so the decode instances run as
-            # `early`. Prefill keeps its policy and SGLang validates it as usual.
-            decode_args = [_as_early_decode(args) for args in decode_args]
+            # `early`. Prefill keeps a deferred policy and SGLang validates it as
+            # usual: prefill_complete stands in for prefill_start, which this
+            # SGLang does not know yet. The simulated transport bootstraps at
+            # once, so prefill schedules both the same way.
+            decode_args = [_with_policy(args, "early") for args in decode_args]
+            prefill_args = [
+                _with_policy(args, "prefill_complete") for args in prefill_args
+            ]
         self.router = router if router is not None else PDRouter()
         base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         self.prefill_runners = []
@@ -310,9 +339,14 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
 
     @staticmethod
     def _merge_gen_token_latencies(
-        prefill_stat: dict, decode_stat: dict
+        prefill_stat: dict, decode_stat: dict, prefill_end: Optional[float] = None
     ) -> tuple[list, float]:
-        """Merge both passes and attribute Decode transfer wait to TTFT."""
+        """Merge both passes and attribute Decode transfer wait to TTFT.
+
+        Decode counts from its own start. When it started before ``prefill_end``
+        to reserve KV, the time up to ``prefill_end`` is already in the prefill
+        latencies and is dropped from the decode ones.
+        """
         prefill_gen = list(prefill_stat["gen_token_latencies"])
         # Prefill generated the only token; the Decode handoff adds only its wait.
         decode_gen = (
@@ -325,11 +359,14 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         queue_end = decode_stat["queue_end"]
         if not prefill_gen or min(created, queue_end) < 0:
             return merged, 0.0
-        wait = max(queue_end - created, 0.0)
+        overlap = 0.0 if prefill_end is None else max(prefill_end - created, 0.0)
+        wait = max(queue_end - created - overlap, 0.0)
         if not decode_gen:
             merged[0] += wait
             return merged, wait
         first_decode = len(prefill_gen)
+        if overlap:
+            merged[first_decode] = max(merged[first_decode] - overlap, 0.0)
         shifted = min(wait, merged[first_decode])
         merged[first_decode] -= shifted
         merged[0] += shifted
@@ -344,13 +381,22 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             d_stat = self.decode_stats.get(rid)
             if p_stat is None or d_stat is None:
                 continue
-            latencies, wait = self._merge_gen_token_latencies(p_stat, d_stat)
+            latencies, wait = self._merge_gen_token_latencies(
+                p_stat,
+                d_stat,
+                p_stat["last_event_time"] if self.model_decode_reservation else None,
+            )
             # The prefill pass owns arrival, queueing and cache-hit accounting.
             stat = RequestStats(**p_stat)
             stat.output_length = d_stat.get("output_length", stat.output_length)
             stat.gen_token_latencies = latencies
             stat.last_event_time = stat.created_time + sum(latencies)
             stat.decode_first_token_wait = wait
+            alloc_wait = d_stat.get("decode_alloc_wait_s")
+            if alloc_wait is not None:
+                reserved_at = d_stat["created_time"] + alloc_wait
+                stat.decode_alloc_wait_s = alloc_wait
+                stat.decode_kv_idle_s = max(d_stat["queue_end"] - reserved_at, 0.0)
             stat.prefill_instance, stat.decode_instance = self.routes[rid]
             transfer = self.transfers.get(rid)
             if transfer is not None:
@@ -386,15 +432,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             decode_allocation_policy=self.decode_allocation_policy,
         )
         self.transfers = plan.transfers
-        # Under prefill_complete the handoff starts only once Decode has
-        # allocated, so a late allocation delays it (see the transfer gate).
-        deferred = self.decode_allocation_policy == "prefill_complete"
         for req in dataset:
             transfer = self.transfers.get(req.extra_args.get("rid"))
             if transfer is not None:
                 req.custom_params["kv_xfer_visible_s"] = transfer.visible_s
-                if deferred:
-                    req.custom_params["kv_xfer_after_alloc"] = True
         logger.info(
             "KV waves: annotated %d/%d requests on %d transfer queue(s); estimator=%s",
             len(self.transfers),
@@ -407,7 +448,11 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def carry_prefill_end_to_decode(
         self, dataset: BaseDataset
     ) -> tuple[list[GenericRequest], list[str]]:
-        """Rebase Decode inputs and report the IDs without a Prefill end time."""
+        """Rebase Decode inputs and report the IDs without a Prefill end time.
+
+        Decode starts each request when it may reserve its KV. The annotated
+        wait counts from the prefill end, so it grows by any earlier start.
+        """
         ready, missing = [], []
         for req in dataset:
             rid = req.extra_args["rid"]
@@ -415,9 +460,50 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             if stat is None or "last_event_time" not in stat:
                 missing.append(rid)
                 continue
-            req.custom_params["created_time"] = float(stat["last_event_time"])
+            start = self._decode_start(stat)
+            early_s = float(stat["last_event_time"]) - start
+            after_alloc = self._after_allocation_s(stat, self.transfers.get(rid))
+            req.custom_params["created_time"] = start
+            if early_s > 0:
+                req.custom_params["kv_xfer_visible_s"] = early_s + (
+                    req.custom_params.get("kv_xfer_visible_s", 0.0)
+                )
+            if after_alloc:
+                req.custom_params["kv_xfer_after_alloc_s"] = after_alloc
             ready.append(req)
         return ready, missing
+
+    def _decode_start(self, prefill_stat: dict) -> float:
+        """When the policy first lets Decode reserve the request's KV."""
+        if self.model_decode_reservation:
+            if self.decode_allocation_policy == "early":
+                return float(prefill_stat["created_time"])
+            if self.decode_allocation_policy == "prefill_start":
+                return float(prefill_stat["queue_end"])
+        return float(prefill_stat["last_event_time"])
+
+    def _after_allocation_s(self, prefill_stat: dict, transfer) -> float:
+        """The least time from Decode's allocation to the KV's arrival.
+
+        It matters only when Decode allocates late; an allocation on time never
+        beats the planned transfer.
+        """
+        policy = self.decode_allocation_policy
+        visible = 0.0 if transfer is None else transfer.visible_s
+        if policy == "prefill_complete":
+            return visible
+        if not self.model_decode_reservation:
+            return 0.0
+        if policy == "early":
+            # Prefill does not start a request before Decode has allocated.
+            service = prefill_stat["last_event_time"] - prefill_stat["queue_end"]
+            return service + visible
+        # prefill_start: prefill runs on regardless and sends what it has.
+        if transfer is None:
+            return 0.0
+        kv_cfg = ConfigManager.get_kv_transfer_config()
+        handoff = float(kv_cfg.get("bootstrap_alpha_s", 0.0)) + transfer.send_s
+        return handoff * kv_cfg.get("visible_scale", 1.0)
 
     def _run_pass(
         self,
@@ -516,7 +602,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 req.custom_params["created_time"] = arrival
                 arrival += np.random.exponential(1.0 / benchmark_config.request_rate)
         # Every pass replays created_time: generated arrivals above, then each
-        # request's prefill end on the decode pass.
+        # request's decode start (see _decode_start) on the decode pass.
         config = replace(benchmark_config, ignore_request_timestamp=False)
         arrivals = [req.custom_params.get("created_time", 0) for req in dataset]
         end_times = self.router.end_times
@@ -538,7 +624,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 for req, arrival in zip(dataset, arrivals):
                     req.custom_params["created_time"] = arrival
                     req.custom_params.pop("kv_xfer_visible_s", None)
-                    req.custom_params.pop("kv_xfer_after_alloc", None)
+                    req.custom_params.pop("kv_xfer_after_alloc_s", None)
                 self.flush_cache()
             previous = self.routes
             self.route_requests(dataset, end_times)
@@ -604,6 +690,11 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
 
         return {
             **combined_metrics,
+            # Prompt KV that Decode held reserved before it ran the request.
+            "decode_kv_idle_token_s": sum(
+                stat.input_length * (stat.decode_kv_idle_s or 0.0)
+                for stat in self.request_stats
+            ),
             "prefill": prefill_metrics,
             "decode": decode_metrics,
             "prefill_rebased": len(decode_requests),
@@ -669,23 +760,25 @@ def _shared_allocation_policy(server_args: Sequence) -> str:
     return policy
 
 
-def _as_early_decode(args):
-    """A copy of decode ``args`` that runs with the ``early`` policy."""
+def _with_policy(args, policy: str):
+    """``args``, or a copy, launched with the given decode allocation policy."""
+    if getattr(args, "disaggregation_decode_allocation_policy", "early") == policy:
+        return args
     if isinstance(args, msgspec.Struct):
         return msgspec.structs.replace(
-            args, disaggregation_decode_allocation_policy="early"
+            args, disaggregation_decode_allocation_policy=policy
         )
     args = copy.copy(args)
-    args.disaggregation_decode_allocation_policy = "early"
+    args.disaggregation_decode_allocation_policy = policy
     return args
 
 
-def _check_prefill_complete_decode(args) -> None:
-    """Reject the decode options SGLang rejects under prefill_complete.
+def _check_deferred_decode(args, policy: str) -> None:
+    """Reject the decode options SGLang rejects under a deferred policy.
 
-    Simulated decode instances run as ``early`` (see ``_as_early_decode``), so
-    SGLang's own check never sees them. Prefill keeps its policy and backend,
-    and SGLang checks it as usual.
+    Simulated decode instances run as ``early``, so SGLang's own check never
+    sees them. Prefill keeps a deferred policy and its backend, and SGLang
+    checks it as usual.
     """
     unsupported = []
     if getattr(args, "attn_cp_size", 1) != 1:
@@ -708,6 +801,6 @@ def _check_prefill_complete_decode(args) -> None:
         unsupported.append("decode radix cache or decode HiCache")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
-            "yet support " + ", ".join(unsupported)
+            f"--disaggregation-decode-allocation-policy {policy} does not yet "
+            "support " + ", ".join(unsupported)
         )

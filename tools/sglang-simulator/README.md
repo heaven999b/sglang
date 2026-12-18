@@ -633,12 +633,15 @@ The run has two passes with a transfer step between them:
    `disaggregation_decode_allocation_policy="prefill_complete"`, prefill signals
    readiness only after its final chunk and decode allocates before anything is
    sent, so each request becomes one send of its whole prompt,
-   `bootstrap_alpha_s` after its prefill ends.
-3. The decode pass always starts each request at the end of its own prefill and holds
-   it in the transfer queue until the part of the transfer that prefill did not
-   hide has elapsed. Under `prefill_complete` nothing is sent before decode
-   allocates the request's KV, so a decode instance that is short of KV shifts
-   the whole planned handoff, not only the admission.
+   `bootstrap_alpha_s` after its prefill ends. `prefill_start` sends chunks as
+   `early` does, but its bootstrap begins when prefill first schedules the
+   request.
+3. The decode pass starts each request at the end of its own prefill, or when
+   decode may reserve its KV (see below), and holds it in the transfer queue
+   until the part of the transfer that prefill did not hide has elapsed. Under
+   `prefill_complete` nothing is sent before decode allocates the request's KV,
+   so a decode instance that is short of KV shifts the whole planned handoff,
+   not only the admission.
 
 `metrics` reports client-visible TTFT and TPOT across both passes, plus lists of
 per-instance metrics under `prefill` and `decode`; the prefill metrics include
@@ -655,6 +658,39 @@ Requests without a Prefill end time are not sent to Decode. A failed or cancelle
 pass cancels and drains sibling instance and request tasks before returning the
 original exception, so they cannot continue into a later benchmark.
 
+### Comparing decode allocation policies
+
+By default decode holds no KV for a request whose prefill has not finished, so
+`early` gets its reservations for free. Pass `model_decode_reservation=True` to
+charge them, and use it for every policy you compare:
+
+```python
+runner = PDDisaggBenchmarkRunner(
+    prefill_args, decode_args, model_decode_reservation=True
+)
+```
+
+| Policy | Decode starts a request at | After a late allocation, KV arrives no sooner than |
+|---|---|---|
+| `early` | its arrival | its own prefill time plus the visible transfer, since prefill waits for decode |
+| `prefill_start` | the moment prefill first schedules it | `bootstrap_alpha_s` plus the full send, since prefill runs on |
+| `prefill_complete` | its prefill end | the full planned handoff |
+
+The decode scheduler then allocates with its real admission limits, and the
+request keeps that KV until it runs and finishes. Each request statistic carries
+`decode_alloc_wait_s` (from decode's start of the request to its allocation) and
+`decode_kv_idle_s` (from the allocation until decode ran it);
+`metrics["decode_kv_idle_token_s"]` sums the latter over prompt tokens. TTFT and
+TPOT still count each second once. The per-instance `decode` metrics measure
+from decode's own start, so with this option their TTFT includes time the
+request spent in prefill; use the top-level metrics to compare policies.
+
+`prefill_start` requires this option, because it differs from `early` only in
+when decode reserves KV. Prefill itself is not replanned: a late allocation
+delays its own request, not the requests queued behind it. `early` is modelled
+without optimistic prefill, and the runner rejects `optimistic_prefill_attempts`
+with it.
+
 Requirements:
 
 - The two-pass benchmark requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
@@ -670,16 +706,16 @@ Requirements:
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
 - Every instance needs the same `disaggregation_decode_allocation_policy`, as
-  in SGLang. OFFLINE models `early` (the default) and `prefill_complete`;
-  BLOCKING supports only `early`, since its simulated bootstrap server has no
+  in SGLang. OFFLINE models `early` (the default), `prefill_start` and
+  `prefill_complete`; BLOCKING supports only `early`, since its simulated bootstrap server has no
   readiness notification. SGLang defers allocation only over Mooncake or NIXL,
-  so under `prefill_complete` the runner launches its decode instances as
-  `early` on the `fake` backend and models the deferral itself, after rejecting
-  the decode options SGLang rejects with `prefill_complete`. A decode server
-  launched directly with a deferred policy is rejected.
-- Because the decode pass starts at prefill end, the model does not hold decode
-  KV for `early` requests that are still waiting for or running prefill. Two
-  passes also cannot make prefill keep a request's KV while it waits for decode
+  so under the other two the runner launches its decode instances as `early` on
+  the `fake` backend and models the deferral itself, after rejecting the decode
+  options SGLang rejects with a deferred policy. A decode server launched
+  directly with a deferred policy is rejected. SGLang does not accept
+  `prefill_start` yet, so the runner launches prefill as `prefill_complete`,
+  which schedules the same way on the simulated transport.
+- Two passes cannot make prefill keep a request's KV while it waits for decode
   to allocate.
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
@@ -703,7 +739,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `network_profiles` | Path to a JSON file of profiles by name, or the mapping itself. A relative path is tried from the working directory, then from the configuration file's directory and its parents. Required with `network`. |
 | `alpha_us` | Per-send fixed cost. Default `0`. |
 | `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
-| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Under `prefill_complete` it is the readiness handshake after prefill ends instead. Default `0`, for a bootstrap that completes before a request's first batch. |
+| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Under `prefill_complete` it is the readiness handshake after prefill ends instead, and under `prefill_start` it counts from when prefill first schedules the request. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
 | `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |

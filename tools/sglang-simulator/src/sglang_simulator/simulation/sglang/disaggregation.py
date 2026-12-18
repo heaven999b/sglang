@@ -19,6 +19,7 @@ from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
 from sglang_simulator.simulation.sglang.kv_waves import DECODE_ALLOCATION_POLICIES
+from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 
 # Fixed latency and uncontended data time, in seconds.
 _WAVE_TIMES = struct.Struct("!dd")
@@ -608,7 +609,7 @@ def install_transport_hooks():
             policy = server_args.disaggregation_decode_allocation_policy
             check_allocation_policy(policy, blocking=blocking)
             # Mirrors SGLang's KV manager. The PD runner launches decode as
-            # `early`, so under prefill_complete this runs on prefill.
+            # `early`, so under a deferred policy this runs on prefill.
             if policy == "prefill_complete" and any(
                 getattr(state, "value", state) != "dsa"
                 for state in getattr(args, "state_types", ())
@@ -760,15 +761,17 @@ class C_DecodeTransferQueueHook(BaseHook):
                     custom = decode_req.req.sampling_params.custom_params or {}
                     simulation = custom.get("simulation") or {}
                     created = float(simulation.get("created_time", now))
-                    start = created
-                    if simulation.get("kv_xfer_after_alloc"):
-                        # The first poll follows Decode's KV allocation. Under
-                        # prefill_complete nothing is sent before it, so a late
-                        # allocation shifts the whole planned handoff.
-                        start = max(created, now)
+                    # The first poll follows Decode's KV allocation. The plan
+                    # assumes it happens as soon as the policy allows; nothing
+                    # reaches Decode sooner than kv_xfer_after_alloc_s after it.
                     done = max(
-                        now, start + float(simulation.get("kv_xfer_visible_s", 0.0))
+                        now + float(simulation.get("kv_xfer_after_alloc_s", 0.0)),
+                        created + float(simulation.get("kv_xfer_visible_s", 0.0)),
                     )
+                    if "created_time" in simulation:
+                        stats = request_stats_manager.get_req_stats(rid)
+                        if stats.decode_alloc_wait_s is None:
+                            stats.decode_alloc_wait_s = max(now - created, 0.0)
                     StateManager.set_pending_transfer_completion(rid, done)
                 if poll == KVPoll.Success and done is not None and now < done:
                     polls[index] = KVPoll.Transferring

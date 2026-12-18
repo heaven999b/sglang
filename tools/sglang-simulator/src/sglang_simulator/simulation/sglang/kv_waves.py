@@ -2,8 +2,9 @@
 
 Under the ``early`` decode allocation policy, every chunk that finishes after
 the Decode bootstrap becomes one page-aligned wave, as ``send_kv_chunk`` sends
-it. Under ``prefill_complete``, the whole prompt is one wave sent after prefill
-ends. Waves of one request are serial; waves of different requests share
+it. ``prefill_start`` does the same, but its bootstrap begins when prefill first
+schedules the request. Under ``prefill_complete``, the whole prompt is one wave
+sent after prefill ends. Waves of one request are serial; waves of different requests share
 ``max_inflight_waves`` FIFO slots on their transfer queue, and queues share the
 bandwidth of the nodes they send from and to.
 """
@@ -23,7 +24,7 @@ DEFAULT_MAX_INFLIGHT_WAVES = 1
 # many queues by bootstrap room, so one decode instance can use every queue.
 DEFAULT_TRANSFER_QUEUES = 4
 # Values of --disaggregation-decode-allocation-policy the OFFLINE model supports.
-DECODE_ALLOCATION_POLICIES = ("early", "prefill_complete")
+DECODE_ALLOCATION_POLICIES = ("early", "prefill_start", "prefill_complete")
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -136,8 +137,13 @@ def waves_from_chunks(
     created_time: float,
     input_length: int,
     options: WaveOptions,
+    prefill_start: Optional[float] = None,
 ) -> list[Wave]:
-    """The waves ``send_kv_chunk`` emits for one request's prompt."""
+    """The waves ``send_kv_chunk`` emits for one request's prompt.
+
+    ``prefill_start`` is when prefill first scheduled the request; only the
+    ``prefill_start`` policy needs it.
+    """
     if not chunks or input_length <= 0:
         return []
     page_size = options.page_size
@@ -156,7 +162,12 @@ def waves_from_chunks(
 
     # Chunks done before the Decode bootstrap are merged into the next send; a
     # prefill that finishes first sends everything once the bootstrap is done.
-    bootstrap_done = created_time + options.bootstrap_alpha_s
+    bootstrap_start = created_time
+    if options.decode_allocation_policy == "prefill_start":
+        if prefill_start is None:
+            raise ValueError(f"Request {req_id!r} has no prefill start time")
+        bootstrap_start = prefill_start
+    bootstrap_done = bootstrap_start + options.bootstrap_alpha_s
     last_emit = max(chunks[-1].t, bootstrap_done)
     if not options.enabled:
         return [wave(0, last_emit, 0, input_length)]
@@ -340,8 +351,9 @@ def plan_kv_transfers(
     A request uses queue ``room_transfer_queue(rooms[req_id], transfer_queues)``
     of its prefill instance. Queues share node bandwidth across decode instances,
     so no single instance can compute its own transfers. The plan assumes Decode
-    allocates as soon as it can be asked to: at the bootstrap under ``early``,
-    and at the end of prefill under ``prefill_complete``.
+    allocates as soon as it can be asked to: at arrival under ``early``, when
+    prefill first schedules the request under ``prefill_start``, and at the end
+    of prefill under ``prefill_complete``.
     """
     transfer_queues = int(config.get("transfer_queues", DEFAULT_TRANSFER_QUEUES))
     if transfer_queues < 1:
@@ -374,6 +386,7 @@ def plan_kv_transfers(
             created_time=stat["created_time"],
             input_length=stat["input_length"],
             options=options[p_index],
+            prefill_start=stat.get("queue_end"),
         )
         if waves:
             queue = room_transfer_queue(rooms[req_id], transfer_queues)

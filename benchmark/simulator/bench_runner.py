@@ -109,7 +109,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 "created_time": created_time,
             }
             # The PD runner sets these on the decode pass; Decode waits for them.
-            for key in ("kv_xfer_visible_s", "kv_xfer_after_alloc"):
+            for key in ("kv_xfer_visible_s", "kv_xfer_after_alloc_s"):
                 if key in req.custom_params:
                     simulation_params[key] = req.custom_params[key]
 

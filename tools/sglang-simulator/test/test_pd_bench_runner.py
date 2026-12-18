@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import random
 import subprocess
 import sys
 from dataclasses import asdict
@@ -314,6 +315,8 @@ def test_pd_reports_missing_stats_by_role(monkeypatch):
     runner.prefill_runners = runner.decode_runners = [object()]
     runner.routes = {rid: (0, 0) for rid in ("ok", "no-prefill", "no-decode")}
     runner.transfers = {}
+    runner.decode_allocation_policy = "early"
+    runner.model_decode_reservation = False
     runner.annotate_kv_transfers = Mock(return_value=None)
 
     def run_pass(_, role, config, requests):
@@ -440,6 +443,34 @@ def test_single_token_handoff_is_not_counted_twice(monkeypatch, decode_latencies
     assert latencies == pytest.approx([1.2])
     assert wait == pytest.approx(0.2)
     assert decode["gen_token_latencies"] == list(decode_latencies)
+
+
+@pytest.mark.parametrize(
+    ("output_length", "decode_latencies", "expected"),
+    [
+        # Decode started at 0.4 and ran its first token from 1.2 to 1.5. Prefill
+        # already counts up to 1.0, so TTFT gains 0.2 and the next token 0.3.
+        (3, [1.1, 0.1], [1.2, 0.3, 0.1]),
+        (1, [0.8], [1.2]),
+    ],
+)
+def test_early_decode_start_does_not_count_prefill_twice(
+    monkeypatch, output_length, decode_latencies, expected
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+
+    decode = {
+        "output_length": output_length,
+        "created_time": 0.4,
+        "queue_end": 1.2,
+        "gen_token_latencies": decode_latencies,
+    }
+    latencies, wait = PDDisaggBenchmarkRunner._merge_gen_token_latencies(
+        {"gen_token_latencies": [1.0]}, decode, prefill_end=1.0
+    )
+    assert latencies == pytest.approx(expected)
+    assert wait == pytest.approx(0.2)
 
 
 @pytest.mark.parametrize(
@@ -735,15 +766,18 @@ def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
 @pytest.mark.parametrize(
     ("after_alloc", "allocated_at", "done"),
     [
-        # early: prefill sends ahead of a late allocation; the plan stands.
-        (False, 4.0, 5.0),
-        # prefill_complete: the handoff starts when Decode allocates.
-        (True, 0.0, 5.0),
-        (True, 2.0, 7.0),
-        (True, 4.0, 9.0),
+        # No reservation model: the plan stands whenever Decode allocates.
+        (None, 4.0, 5.0),
+        # The KV needs 3 s after the allocation, which the plan may hide.
+        (3.0, 0.0, 5.0),
+        (3.0, 2.0, 5.0),
+        (3.0, 4.0, 7.0),
+        # prefill_complete: nothing is sent before the allocation.
+        (5.0, 0.0, 5.0),
+        (5.0, 2.0, 7.0),
     ],
 )
-def test_transfer_gate_shifts_a_deferred_handoff_to_the_allocation(
+def test_transfer_gate_charges_a_late_allocation(
     monkeypatch, after_alloc, allocated_at, done
 ):
     polls = SimpleNamespace(Success=1, Transferring=2, Failed=0)
@@ -766,8 +800,12 @@ def test_transfer_gate_shifts_a_deferred_handoff_to_the_allocation(
             return [polls.Success]
 
     simulation = {"created_time": 0, "kv_xfer_visible_s": 5}
-    if after_alloc:
-        simulation["kv_xfer_after_alloc"] = True
+    if after_alloc is not None:
+        simulation["kv_xfer_after_alloc_s"] = after_alloc
+    stats = RequestStats(rid="r")
+    monkeypatch.setattr(
+        disaggregation.request_stats_manager, "get_req_stats", lambda rid: stats
+    )
     req = SimpleNamespace(
         rid="r",
         sampling_params=SimpleNamespace(custom_params={"simulation": simulation}),
@@ -782,6 +820,7 @@ def test_transfer_gate_shifts_a_deferred_handoff_to_the_allocation(
     assert queue._poll_with_metadata_gate() == [polls.Transferring]
     clock[0] = done
     assert queue._poll_with_metadata_gate() == [polls.Success]
+    assert stats.decode_alloc_wait_s == allocated_at
 
 
 @pytest.mark.parametrize("raises", [False, True])
@@ -1087,6 +1126,34 @@ def test_prefill_complete_sends_the_whole_prompt_after_prefill(chunked_prefill):
     ]
 
 
+def test_prefill_start_bootstraps_when_prefill_schedules_the_request():
+    def waves(alpha, prefill_start):
+        return waves_from_chunks(
+            [
+                PrefillChunk(t=2.1, extend_end=8192),
+                PrefillChunk(t=2.4, extend_end=10240),
+            ],
+            req_id="r",
+            created_time=0.0,
+            input_length=10240,
+            options=resolve_wave_options(
+                {"bootstrap_alpha_s": alpha},
+                chunked_prefill_size=8192,
+                page_size=256,
+                bytes_per_token=1.0,
+                decode_allocation_policy="prefill_start",
+            ),
+            prefill_start=prefill_start,
+        )
+
+    # A handshake shorter than the first chunk hides behind it; a longer one
+    # merges the first chunk into the next send.
+    assert [(w.emit, w.tokens) for w in waves(0.05, 2.0)] == [(2.1, 8192), (2.4, 2048)]
+    assert [(w.emit, w.tokens) for w in waves(0.25, 2.0)] == [(2.4, 10240)]
+    with pytest.raises(ValueError, match="no prefill start time"):
+        waves(0.05, None)
+
+
 def test_unknown_allocation_policy_is_rejected():
     with pytest.raises(ValueError, match="decode allocation policy"):
         resolve_wave_options(
@@ -1141,6 +1208,7 @@ def _two_chunk_stats():
     return {
         "r0": {
             "created_time": 0.0,
+            "queue_end": 0.25,
             "input_length": 512,
             "last_event_time": 1.0,
             "kv_prefill_chunks": [
@@ -1156,6 +1224,7 @@ def _two_chunk_stats():
     [
         # The first chunk's send hides behind the second chunk's compute.
         ("early", [256, 256], 0.524),
+        ("prefill_start", [256, 256], 0.524),
         # The whole prompt is sent after prefill, so none of it is hidden.
         ("prefill_complete", [512], 1.024),
     ],
@@ -1177,19 +1246,13 @@ def test_prefill_complete_gives_up_the_overlap_with_chunked_prefill(
     assert transfer.send_s == pytest.approx(1.024)
 
 
-@pytest.mark.parametrize("policy", ["early", "prefill_complete"])
-def test_prefill_complete_decode_inputs_start_the_handoff_at_allocation(
-    monkeypatch, policy
-):
+def _decode_inputs(monkeypatch, policy, reservation, kv_config, stats=None):
+    """Annotate and rebase one request as the runner does between the passes."""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
     from benchmark.simulator import pd_bench_runner
 
     config = pd_bench_runner.ConfigManager
-    monkeypatch.setattr(
-        config,
-        "get_kv_transfer_config",
-        lambda: {"bandwidth_gbps": 1e-6, "visible_scale": 0.5},
-    )
+    monkeypatch.setattr(config, "get_kv_transfer_config", lambda: kv_config)
     monkeypatch.setattr(
         config,
         "get_accelerator_info",
@@ -1197,22 +1260,135 @@ def test_prefill_complete_decode_inputs_start_the_handoff_at_allocation(
     )
     runner = object.__new__(pd_bench_runner.PDDisaggBenchmarkRunner)
     runner.decode_allocation_policy = policy
-    runner.prefill_stats = _two_chunk_stats()
+    runner.model_decode_reservation = reservation
+    runner.prefill_stats = _two_chunk_stats() if stats is None else stats
     runner.routes = {"r0": (0, 0)}
+    runner.transfers = {}
     req = GenericRequest(
         token_ids=[1] * 512,
         input_length=512,
         output_length=2,
         extra_args={"rid": "r0", "bootstrap_room": 0},
+        custom_params={"created_time": 0.0},
     )
-    assert runner.annotate_kv_transfers(SimpleDataset(reqs=[req]), [LAYOUT]) == 1
-    assert req.custom_params["kv_xfer_visible_s"] == pytest.approx(
-        0.5 * (0.524 if policy == "early" else 1.024)
-    )
-    if policy == "early":
-        assert "kv_xfer_after_alloc" not in req.custom_params
+    dataset = SimpleDataset(reqs=[req])
+    runner.annotate_kv_transfers(dataset, [LAYOUT])
+    ready, missing = runner.carry_prefill_end_to_decode(dataset)
+    assert (len(ready), missing) == (1, [])
+    return req.custom_params
+
+
+# Arrival 0, prefill from 0.25 to 1.0. Chunked sends leave 0.524 s visible after
+# prefill; the whole prompt takes 1.024 s.
+@pytest.mark.parametrize(
+    ("policy", "reservation", "created", "visible", "after_alloc"),
+    [
+        ("early", False, 1.0, 0.524, None),
+        ("prefill_complete", False, 1.0, 1.024, 1.024),
+        # Prefill waits for the allocation: 0.75 s of compute, then the tail.
+        ("early", True, 0.0, 1.524, 1.274),
+        # Prefill runs on: only the send has to follow a late allocation.
+        ("prefill_start", True, 0.25, 1.274, 1.024),
+        ("prefill_complete", True, 1.0, 1.024, 1.024),
+    ],
+)
+def test_decode_starts_when_the_policy_lets_it_reserve_kv(
+    monkeypatch, policy, reservation, created, visible, after_alloc
+):
+    params = _decode_inputs(monkeypatch, policy, reservation, {"bandwidth_gbps": 1e-6})
+    assert params["created_time"] == created
+    assert params["kv_xfer_visible_s"] == pytest.approx(visible)
+    if after_alloc is None:
+        assert "kv_xfer_after_alloc_s" not in params
     else:
-        assert req.custom_params["kv_xfer_after_alloc"] is True
+        assert params["kv_xfer_after_alloc_s"] == pytest.approx(after_alloc)
+
+
+def test_reservation_scales_only_the_transfer_waits(monkeypatch):
+    config = {"bandwidth_gbps": 1e-6, "visible_scale": 0.5, "bootstrap_alpha_s": 0.1}
+    start = _decode_inputs(monkeypatch, "prefill_start", True, config)
+    assert start["kv_xfer_visible_s"] == pytest.approx(0.75 + 0.5 * 0.524)
+    assert start["kv_xfer_after_alloc_s"] == pytest.approx(0.5 * (0.1 + 1.024))
+    early = _decode_inputs(monkeypatch, "early", True, config)
+    assert early["kv_xfer_visible_s"] == pytest.approx(1.0 + 0.5 * 0.524)
+    assert early["kv_xfer_after_alloc_s"] == pytest.approx(0.75 + 0.5 * 0.524)
+
+
+@pytest.mark.parametrize(
+    ("policy", "created", "visible", "after_alloc"),
+    [("early", 0.0, 1.0, 0.75), ("prefill_start", 0.25, 0.75, None)],
+)
+def test_reservation_waits_for_prefill_without_a_transfer_model(
+    monkeypatch, policy, created, visible, after_alloc
+):
+    params = _decode_inputs(monkeypatch, policy, True, {})
+    assert params["created_time"] == created
+    assert params["kv_xfer_visible_s"] == pytest.approx(visible)
+    assert params.get("kv_xfer_after_alloc_s") == after_alloc
+
+
+@pytest.mark.parametrize("policy", ["early", "prefill_start", "prefill_complete"])
+def test_an_allocation_on_time_never_delays_the_plan(monkeypatch, policy):
+    rng = random.Random(0)
+    for _ in range(200):
+        start = rng.uniform(0, 2)
+        first = start + rng.uniform(0.01, 1)
+        end = first + rng.uniform(0.01, 1)
+        stats = {
+            "r0": {
+                "created_time": 0.0,
+                "queue_end": start,
+                "input_length": 512,
+                "last_event_time": end,
+                "kv_prefill_chunks": [
+                    {"t": first, "extend_end": 256},
+                    {"t": end, "extend_end": 512},
+                ],
+            }
+        }
+        config = {
+            "bandwidth_gbps": 10 ** rng.uniform(-7, -4),
+            "alpha_us": rng.choice([0, 1000]),
+            "bootstrap_alpha_s": rng.choice([0.0, rng.uniform(0, 2)]),
+            "visible_scale": rng.choice([0.0, 0.3, 1.0]),
+            "chunked_prefill": rng.random() < 0.8,
+        }
+        params = _decode_inputs(monkeypatch, policy, True, config, stats)
+        late = params.get("kv_xfer_after_alloc_s", 0.0) - params["kv_xfer_visible_s"]
+        assert late <= 1e-9, (policy, stats, config)
+
+
+def test_prefill_start_needs_the_reservation_model(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator import pd_bench_runner
+
+    factory = Mock()
+    monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", factory)
+
+    def args(policy, **fields):
+        return SimpleNamespace(disaggregation_decode_allocation_policy=policy, **fields)
+
+    def run(policy, reservation, **prefill):
+        return pd_bench_runner.PDDisaggBenchmarkRunner(
+            [args(policy, **prefill)],
+            [args(policy)],
+            router=object(),
+            model_decode_reservation=reservation,
+        )
+
+    with pytest.raises(ValueError, match="model_decode_reservation=True"):
+        run("prefill_start", False)
+    with pytest.raises(ValueError, match="optimistic prefill"):
+        run("early", True, optimistic_prefill_attempts=1)
+    factory.assert_not_called()
+
+    runner = run("prefill_start", True)
+    assert runner.decode_allocation_policy == "prefill_start"
+    # SGLang validates prefill as a deferred policy it knows; decode is fake.
+    assert [
+        call.args[0].disaggregation_decode_allocation_policy
+        for call in factory.call_args_list
+    ] == ["prefill_complete", "early"]
 
 
 @pytest.mark.parametrize(
@@ -1229,20 +1405,22 @@ def test_prefill_complete_decode_inputs_start_the_handoff_at_allocation(
         ({"enable_hierarchical_cache": True}, "decode HiCache"),
     ],
 )
-def test_prefill_complete_rejects_what_sglang_rejects_on_decode(
-    monkeypatch, decode_args, message
+@pytest.mark.parametrize("policy_name", ["prefill_start", "prefill_complete"])
+def test_deferred_policies_reject_what_sglang_rejects_on_decode(
+    monkeypatch, decode_args, message, policy_name
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
     from benchmark.simulator import pd_bench_runner
 
     factory = Mock()
     monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", factory)
-    policy = {"disaggregation_decode_allocation_policy": "prefill_complete"}
-    with pytest.raises(ValueError, match=message):
+    policy = {"disaggregation_decode_allocation_policy": policy_name}
+    with pytest.raises(ValueError, match=f"{policy_name} does not yet.*{message}"):
         pd_bench_runner.PDDisaggBenchmarkRunner(
             [SimpleNamespace(**policy)],
             [SimpleNamespace(**policy, **decode_args)],
             router=object(),
+            model_decode_reservation=True,
         )
     factory.assert_not_called()
 
@@ -1388,7 +1566,7 @@ def test_decode_requests_forward_both_transfer_waits(monkeypatch):
         custom_params={
             "created_time": 2.0,
             "kv_xfer_visible_s": 0.5,
-            "kv_xfer_after_alloc": True,
+            "kv_xfer_after_alloc_s": 0.25,
         },
     )
     [(_, params)] = list(runner.get_request(SimpleDataset(reqs=[req])))
@@ -1396,7 +1574,7 @@ def test_decode_requests_forward_both_transfer_waits(monkeypatch):
         "total_request": 1,
         "created_time": 2.0,
         "kv_xfer_visible_s": 0.5,
-        "kv_xfer_after_alloc": True,
+        "kv_xfer_after_alloc_s": 0.25,
     }
 
 
