@@ -139,6 +139,7 @@ def test_offline_idle_host_work_is_counted_once(
         sim_draft_distribution = SimpleNamespace(enabled=False)
         disagg_decode_prealloc_queue = None
         disagg_decode_transfer_queue = None
+        inflight_steps = ()
 
         def __init__(self):
             pass
@@ -203,6 +204,11 @@ def test_offline_idle_host_work_is_counted_once(
     try:
         StateManager.set_global_clock(previous_token_time)
         StateManager.set_last_real_time_ts(last_real_time)
+        # A launched step still owes its result, so the clock must not jump.
+        scheduler.inflight_steps = [object()]
+        scheduler.get_new_batch_prefill()
+        assert StateManager.get_global_clock() == previous_token_time
+        scheduler.inflight_steps = []
         clock.now += host_work
         scheduler.get_new_batch_prefill()
         clock.now += 0.002
