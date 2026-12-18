@@ -2,6 +2,7 @@
 
 import copy
 import heapq
+import json
 import math
 import random
 from dataclasses import asdict, replace
@@ -472,7 +473,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                     req.custom_params.get("kv_xfer_visible_s", 0.0)
                 )
             if late_steps:
-                req.custom_params["kv_xfer_late_steps"] = late_steps
+                # SGLang accepts only scalars inside a custom_params object.
+                req.custom_params["kv_xfer_late_steps"] = json.dumps(late_steps)
             if after_alloc:
                 req.custom_params["kv_xfer_after_alloc_s"] = after_alloc
             ready.append(req)
