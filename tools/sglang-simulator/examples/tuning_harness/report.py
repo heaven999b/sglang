@@ -13,6 +13,22 @@ PARETO_AXES = (
 )
 
 
+# Whether a higher value is better, for every metric a simulation records.
+HIGHER_IS_BETTER = {
+    "goodput_per_gpu": True,
+    "slo_attainment": True,
+    "output_tokens_per_s_per_gpu": True,
+    "prefix_cache_hit": True,
+    "p50_ttft_s": False,
+    "p90_ttft_s": False,
+    "p50_tpot_s": False,
+    "p90_tpot_s": False,
+    "mean_session_s": False,
+    "duration_s": False,
+    "decode_kv_idle_token_s": False,
+}
+
+
 @dataclass(frozen=True)
 class SLO:
     ttft_s: float

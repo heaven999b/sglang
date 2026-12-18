@@ -4,9 +4,12 @@ A small reference harness that searches prefill/decode serving settings in the
 OFFLINE simulator and promotes a winner only if paired real-hardware runs confirm
 it. It uses the public PD benchmark (`PDDisaggBenchmarkRunner`) and nothing else.
 
+With SGLang and the simulator [installed](../../README.md), run from the checkout:
+
 ```bash
 cd /path/to/sglang
-export PYTHONPATH=$PWD:$PWD/tools/sglang-simulator/examples
+export PYTHONPATH=$PWD/tools/sglang-simulator/examples${PYTHONPATH:+:$PYTHONPATH}
+export SGLANG_USE_CPU_ENGINE=1
 python3 -m tuning_harness search \
   --config tools/sglang-simulator/examples/tuning_harness/configs/agent_pd.json \
   --out /tmp/tuning
@@ -38,8 +41,9 @@ policy. Point `sim_config` at a calibrated predictor before trusting a ranking.
    Pareto front over goodput, p90 TTFT and p90 TPOT.
 5. **Ledger.** `ledger.jsonl` gets one record per run: candidate, hashes of the
    workload, simulator config, predictor files and model config, the SGLang commit
-   with a hash of local changes, replay convergence and metrics. A rerun reuses
-   finished records whose inputs and code are unchanged.
+   with a hash of local changes, replay convergence and metrics. Candidates run this
+   checkout even if another SGLang is installed. A rerun reuses finished records
+   whose inputs and code are unchanged.
 
 `search` exits with 1 if any candidate failed or did not converge. Those are
 listed under the table and never ranked. Logs are in `logs/`.

@@ -30,6 +30,7 @@ def test_discover_partitions_all_simulator_test_files():
     assert [p.name for p in by_suite["pd-e2e"]] == [
         "test_simulation_pd_blocking_e2e.py",
         "test_simulation_pd_e2e.py",
+        "test_tuning_harness_e2e.py",
     ]
     cpu_names = {p.name for p in by_suite["cpu"]}
     assert "test_simulation_pp.py" in cpu_names

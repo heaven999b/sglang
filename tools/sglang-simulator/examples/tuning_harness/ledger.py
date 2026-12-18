@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -19,21 +20,47 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def referenced_files(value, base_dirs: list[Path]) -> dict[str, str]:
-    """Hash every file named by a string inside a JSON config, such as a predictor table."""
+def tree_hash(path: Path) -> str:
+    """Hash a file, or every file below a directory with its relative name."""
+    if path.is_file():
+        return file_hash(path)
+    files = sorted(item for item in path.rglob("*") if item.is_file())
+    return stable_hash([[str(f.relative_to(path)), file_hash(f)] for f in files])
+
+
+def simulator_files(config: dict, config_path: Path, cwd: Path) -> dict[str, str]:
+    """Hash the predictor tables and network profiles a simulator config names.
+
+    Paths resolve as ConfigManager.resolve_config_relative_path does in a worker
+    that runs in ``cwd``. A missing one is an error: the ledger could not tell
+    when it changes.
+    """
+    names = []
+
+    def collect(value, is_path: bool) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                collect(
+                    item,
+                    key.endswith(("database_path", "database_paths"))
+                    or (key == "network_profiles" and isinstance(item, str)),
+                )
+        elif isinstance(value, list):
+            for item in value:
+                collect(item, is_path)
+        elif is_path and value:
+            names.append(value)
+
+    collect(config, False)
     found = {}
-    if isinstance(value, dict):
-        for item in value.values():
-            found.update(referenced_files(item, base_dirs))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(referenced_files(item, base_dirs))
-    elif isinstance(value, str) and value:
-        for base in base_dirs:
-            path = base / value
-            if path.is_file():
-                found[value] = file_hash(path)
-                break
+    for name in names:
+        path = os.path.expandvars(os.path.expanduser(name))
+        # Joining an absolute path returns it unchanged.
+        candidates = [base / path for base in (cwd, *config_path.resolve().parents)]
+        match = next((c for c in candidates if c.exists()), None)
+        if match is None:
+            raise ValueError(f"{config_path} names a missing file: {name}")
+        found[name] = tree_hash(match)
     return found
 
 

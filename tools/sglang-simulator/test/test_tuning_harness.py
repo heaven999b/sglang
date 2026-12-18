@@ -4,6 +4,7 @@ import itertools
 import json
 import math
 import random
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -23,19 +24,23 @@ from tuning_harness.gate import (  # noqa: E402
 )
 from tuning_harness.ledger import (  # noqa: E402
     Ledger,
-    file_hash,
-    referenced_files,
+    simulator_files,
     source_version,
     stable_hash,
 )
 from tuning_harness.report import (  # noqa: E402
+    HIGHER_IS_BETTER,
     SLO,
     pareto_front,
     percentile,
     rank,
     summarize,
 )
-from tuning_harness.simulate import SimulationFailed, check_inputs  # noqa: E402
+from tuning_harness.simulate import (  # noqa: E402
+    SimulationFailed,
+    check_inputs,
+    simulate,
+)
 from tuning_harness.space import Candidate, choose, grid  # noqa: E402
 from tuning_harness.workload import (  # noqa: E402
     ClosedLoopReplay,
@@ -378,14 +383,62 @@ def test_ledger_reuses_only_runs_that_finished(tmp_path):
 def test_hashes_follow_content(tmp_path):
     assert stable_hash({"a": 1, "b": 2}) == stable_hash({"b": 2, "a": 1})
     assert stable_hash([1]) != stable_hash([2])
-    table = tmp_path / "table.json"
-    table.write_text("{}")
-    config = {"predictor": {"name": "replay", "database_path": "table.json"}}
-    before = referenced_files(config, [tmp_path])
-    assert before == {"table.json": file_hash(table)}
-    table.write_text("{ }")
-    assert referenced_files(config, [tmp_path]) != before
     assert source_version(tmp_path) == {"commit": None, "changes_sha256": None}
+
+
+def test_simulator_files_are_hashed_where_the_simulator_finds_them(
+    tmp_path, monkeypatch
+):
+    from sglang_simulator.simulation.manager import ConfigManager
+
+    cwd, config_path = tmp_path / "cwd", tmp_path / "a" / "cfg" / "sim.json"
+    files = {
+        cwd / "both.json": "cwd",
+        tmp_path / "a" / "both.json": "parent",
+        tmp_path / "a" / "tables" / "replay.json": "table",
+        tmp_path / "a" / "silicon" / "h100" / "perf.txt": "directory",
+        config_path: "{}",
+    }
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("PROFILES", "tables")
+    found = {
+        "both.json": cwd / "both.json",
+        "tables/replay.json": tmp_path / "a" / "tables" / "replay.json",
+        "silicon": tmp_path / "a" / "silicon",
+    }
+    for name, path in found.items():
+        assert Path(ConfigManager.resolve_config_relative_path(name)) == path
+
+    config = {
+        "predictor": {
+            "name": "replay",
+            "database_path": "tables/replay.json",
+            "stage_database_paths": ["both.json", "silicon"],
+        },
+        "kv_transfer_config": {"network_profiles": "$PROFILES/replay.json"},
+    }
+
+    def hashes():
+        return simulator_files(config, config_path, cwd)
+
+    before = hashes()
+    assert set(before) == {*found, "$PROFILES/replay.json"}
+    (tmp_path / "a" / "both.json").write_text("not the one that is loaded")
+    assert hashes() == before
+    for name, path in found.items():
+        changed = path if path.is_file() else path / "h100" / "perf.txt"
+        original = changed.read_text()
+        changed.write_text("new")
+        assert hashes()[name] != before[name]
+        changed.write_text(original)
+    config["kv_transfer_config"] = {"network_profiles": {"lan": {"alpha_us": 1}}}
+    config["predictor"]["database_path"] = "gone.json"
+    with pytest.raises(ValueError, match="missing file: gone.json"):
+        hashes()
 
 
 def test_source_version_sees_untracked_code(tmp_path):
@@ -419,8 +472,34 @@ def test_settings_that_break_comparisons_are_rejected():
         check_inputs({**good, "scheduler": {}})
     with pytest.raises(ValueError, match="kv_transfer_config"):
         check_inputs({**good, "kv_transfer_config": {}})
+    with pytest.raises(ValueError, match="output_length"):
+        check_inputs({**good, "output_length": {"distribution": "constant"}})
     with pytest.raises(ValueError, match="chunked_prefill_size"):
         check_inputs(good, {}, {"chunked_prefill_size": 1})
+
+
+def test_workers_import_the_checkout_the_ledger_records(tmp_path, monkeypatch):
+    stale = tmp_path / "installed"
+    for package in ("sglang", "sglang_simulator"):
+        (stale / package).mkdir(parents=True)
+        (stale / package / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(stale))
+    # Stand in for the interpreter: report the worker's imports, then fail.
+    python = tmp_path / "python"
+    python.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+        "'import importlib.util as u; print(*(u.find_spec(n).origin "
+        'for n in ("sglang", "sglang_simulator"))); raise SystemExit(3)\'\n'
+    )
+    python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(python))
+    with pytest.raises(SimulationFailed, match="exited with 3"):
+        simulate({}, tmp_path / "log", timeout_s=60)
+    root = Path(__file__).resolve().parents[3]
+    assert (tmp_path / "log").read_text().split() == [
+        str(root / "python" / "sglang" / "__init__.py"),
+        str(root / "tools/sglang-simulator/src/sglang_simulator/__init__.py"),
+    ]
 
 
 def _fake_run(calls, outcome):
@@ -544,3 +623,55 @@ def test_gate_command_compares_with_the_ledger(tmp_path, capsys):
     assert cli.main(command) == 0
     assert json.loads(capsys.readouterr().out)["simulation"] is None
     assert len(ledger.records()) == 4
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"min_gian": 0.02}, r"unknown fields \['min_gian'\]"),
+        ({"higher_is_better": "false"}, "must be true or false"),
+        ({"metric": "p90_ttft_s"}, "wrong for p90_ttft_s"),
+    ],
+)
+def test_gate_rejects_measurements_it_could_misread(tmp_path, fields, message):
+    path = tmp_path / "measurements.json"
+    data = {
+        "metric": "goodput_per_gpu",
+        "higher_is_better": True,
+        "baseline": {},
+        "candidate": {},
+        "pairs": [{"order": "AB", "baseline": 1.0, "candidate": 1.1}],
+    }
+    path.write_text(json.dumps({**data, **fields}))
+    with pytest.raises(ValueError, match=message):
+        cli.load_measurements(path)
+
+
+def test_every_recorded_metric_has_a_direction():
+    summary = summarize([_timeline("a", 0.0, 1.0, 0.5, 0.01)], SLO(1, 1), gpus=1)
+    assert set(summary) - set(HIGHER_IS_BETTER) == {"requests", "gpus"}
+
+
+def test_a_simulated_value_of_zero_is_compared_as_such(tmp_path):
+    arms = {"baseline": Candidate(), "candidate": Candidate(router="power_of_two")}
+
+    def record(arm, value, inputs):
+        return {
+            "kind": "simulation",
+            "status": "ok",
+            "candidate": arms[arm].as_dict(),
+            "inputs": inputs,
+            "sglang": None,
+            "metrics": {"goodput_per_gpu": value},
+        }
+
+    records = [
+        record("baseline", 5.0, "old"),
+        record("candidate", 6.0, "old"),
+        record("baseline", 0.0, "new"),
+        record("candidate", 2.0, "new"),
+    ]
+    assert cli._simulated_arms(records, arms, "goodput_per_gpu") == (0.0, 2.0)
+    result = compare_with_simulation(_pairs([0.1] * 2), 0.0, 2.0)
+    assert result["baseline_error"] == -1
+    assert result["simulated_change"] is result["same_direction"] is None

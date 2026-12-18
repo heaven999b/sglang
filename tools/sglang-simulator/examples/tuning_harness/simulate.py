@@ -49,6 +49,11 @@ def check_inputs(sim_config: dict, *server_args: dict) -> None:
             "Set kv_transfer_config in the simulator config: without it KV "
             "transfers are free and allocation policies cannot be compared"
         )
+    if sim_config.get("output_length"):
+        raise ValueError(
+            "Remove output_length from the simulator config: the workload sets the "
+            "length of every turn"
+        )
     for args in server_args:
         reserved = sorted(set(args) & set(_RESERVED_ARGS))
         if reserved:
@@ -198,7 +203,14 @@ def worker_main(job_path: str, result_path: str) -> None:
 def simulate(job: dict, log_path: Path, timeout_s: float) -> dict:
     """Run ``job`` in a worker process and return its result."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    paths = [str(PACKAGE_PARENT), str(SGLANG_ROOT), os.environ.get("PYTHONPATH")]
+    # Run this checkout, whose version the ledger records, not an installed SGLang.
+    paths = [
+        str(SGLANG_ROOT / "python"),
+        str(SGLANG_ROOT / "tools" / "sglang-simulator" / "src"),
+        str(SGLANG_ROOT),
+        str(PACKAGE_PARENT),
+        os.environ.get("PYTHONPATH"),
+    ]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(path for path in paths if path)}
     with tempfile.TemporaryDirectory(prefix="tuning-harness-job-") as tmp:
         job_path, result_path = Path(tmp, "job.json"), Path(tmp, "result.json")

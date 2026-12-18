@@ -107,7 +107,10 @@ def judge(
 def compare_with_simulation(
     pairs: Sequence[Pair], simulated_baseline: float, simulated_candidate: float
 ) -> dict:
-    """Relative errors of the simulated values and of the simulated change."""
+    """Relative errors of the simulated values and of the simulated change.
+
+    The change is None if the simulated baseline is 0.
+    """
 
     def mean(name: str) -> float:
         return math.fsum(getattr(pair, name) for pair in pairs) / len(pairs)
@@ -115,11 +118,13 @@ def compare_with_simulation(
     real = math.exp(
         math.fsum(math.log(p.candidate / p.baseline) for p in pairs) / len(pairs)
     )
-    simulated = simulated_candidate / simulated_baseline
+    simulated = simulated_candidate / simulated_baseline if simulated_baseline else None
     return {
         "baseline_error": simulated_baseline / mean("baseline") - 1,
         "candidate_error": simulated_candidate / mean("candidate") - 1,
-        "simulated_change": simulated - 1,
+        "simulated_change": None if simulated is None else simulated - 1,
         "measured_change": real - 1,
-        "same_direction": (simulated - 1) * (real - 1) > 0,
+        "same_direction": (
+            None if simulated is None else (simulated - 1) * (real - 1) > 0
+        ),
     }

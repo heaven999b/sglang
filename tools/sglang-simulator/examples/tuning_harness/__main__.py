@@ -2,14 +2,15 @@
 
 import argparse
 import json
+import signal
 import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .gate import Pair, compare_with_simulation, judge
-from .ledger import Ledger, file_hash, referenced_files, source_version, stable_hash
-from .report import SLO, pareto_front, rank, summarize
+from .ledger import Ledger, file_hash, simulator_files, source_version, stable_hash
+from .report import HIGHER_IS_BETTER, SLO, pareto_front, rank, summarize
 from .simulate import (
     SGLANG_ROOT,
     SimulationFailed,
@@ -32,13 +33,32 @@ _OPTIONAL = {
 }
 
 
-def load_config(path: Path) -> dict:
+def _load(path: Path, required, optional) -> dict:
     config = json.loads(path.read_text())
-    missing = [name for name in _REQUIRED if name not in config]
-    unknown = sorted(set(config) - set(_REQUIRED) - set(_OPTIONAL))
+    missing = [name for name in required if name not in config]
+    unknown = sorted(set(config) - set(required) - set(optional))
     if missing or unknown:
         raise ValueError(f"{path}: missing fields {missing}, unknown fields {unknown}")
+    return config
+
+
+def load_config(path: Path) -> dict:
+    config = _load(path, _REQUIRED, _OPTIONAL)
     return {**{name: make() for name, make in _OPTIONAL.items()}, **config}
+
+
+def load_measurements(path: Path) -> dict:
+    data = _load(
+        path,
+        ("metric", "higher_is_better", "baseline", "candidate", "pairs"),
+        ("min_gain", "alpha"),
+    )
+    higher, metric = data["higher_is_better"], data["metric"]
+    if type(higher) is not bool:
+        raise ValueError(f"{path}: higher_is_better must be true or false")
+    if HIGHER_IS_BETTER.get(metric, higher) is not higher:
+        raise ValueError(f"{path}: higher_is_better is wrong for {metric}")
+    return data
 
 
 def _now() -> str:
@@ -97,9 +117,7 @@ def search(config_path: Path, out_dir: Path, run=simulate) -> int:
     inputs = {
         "workload_sha256": stable_hash(job["sessions"]),
         "sim_config_sha256": stable_hash(sim_config),
-        "sim_files_sha256": referenced_files(
-            sim_config, [sim_config_path.parent, Path.cwd()]
-        ),
+        "sim_files_sha256": simulator_files(sim_config, sim_config_path, SGLANG_ROOT),
         "model": config["model_path"],
         "model_config_sha256": (
             file_hash(model_config) if model_config.is_file() else None
@@ -198,15 +216,16 @@ def _simulated_arms(
             continue
         run = runs.setdefault(stable_hash([record["inputs"], record["sglang"]]), {})
         for name, arm in arms.items():
-            if record["candidate"] == arm.as_dict() and record["metrics"].get(metric):
-                run.setdefault(name, record["metrics"][metric])
+            value = record["metrics"].get(metric)
+            if record["candidate"] == arm.as_dict() and value is not None:
+                run.setdefault(name, value)
         if len(run) == len(arms):
             return run["baseline"], run["candidate"]
     return None
 
 
 def gate(measurements_path: Path, ledger_path: Path | None) -> int:
-    data = json.loads(measurements_path.read_text())
+    data = load_measurements(measurements_path)
     pairs = [Pair(**pair) for pair in data["pairs"]]
     verdict = judge(
         pairs,
@@ -254,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
         worker_main(args.job, args.result)
         return 0
     if args.command == "search":
+        # Unwind on SIGTERM too, so that the running worker is cleaned up.
+        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
         return search(args.config, args.out)
     return gate(args.measurements, args.ledger)
 
