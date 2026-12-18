@@ -140,7 +140,12 @@ class ReqDispatcher:
         return simulation_args["created_time"]
 
     def has_next(self) -> bool:
-        return len(self.future_queue) > 0
+        """Whether the replay has started and a request has yet to arrive.
+
+        Until every request is received, the queue is not ordered and its head
+        says nothing about the next arrival.
+        """
+        return self.offline_recv_all_requests and len(self.future_queue) > 0
 
     def next_req_from_future_ts(self) -> float:
         return self.future_queue[0][0]
@@ -752,6 +757,11 @@ class C_SchedulerHook(BaseHook):
                     else:
                         # Chunked request
                         pass
+            elif len(scheduler.inflight_steps) > 0:
+                # The overlap loop has launched a step whose result it has not
+                # processed. That result advances the clock; jumping ahead first
+                # would complete the step at the next arrival.
+                return
             elif waits_without_batch(scheduler, running_batch):
                 # Prefetching, or a decode instance waiting on a KV cache transfer:
                 # those requests sit in the transfer queue, not in waiting_queue.
@@ -765,7 +775,6 @@ class C_SchedulerHook(BaseHook):
                 )
                 if (
                     C_SchedulerHook.REQ_DISPATCHER.has_next()
-                    and not getattr(scheduler, "result_queue", ())
                     and not has_inflight_pp_mb
                     and len(running_batch.reqs) == 0
                 ):

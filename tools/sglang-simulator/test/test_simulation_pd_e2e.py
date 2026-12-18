@@ -255,6 +255,42 @@ def test_pd_disagg_runs_every_instance(
         runner.shutdown()
 
 
+def test_pd_completion_does_not_depend_on_the_next_arrival(sim_config, tmp_path):
+    """A step in flight when the instance goes idle completes on its own time."""
+    from benchmark.simulator.pd_bench_runner import (
+        PDDisaggBenchmarkRunner,
+        RecordedPDRouter,
+    )
+
+    runner = PDDisaggBenchmarkRunner(
+        [_server_args("prefill", 0)],
+        [_server_args("decode", 0)],
+        output_dir=str(tmp_path / "out"),
+        router=RecordedPDRouter({"pd-0": (0, 0), "pd-1": (0, 0)}),
+    )
+    try:
+        completions = []
+        for next_arrival in (10.0, 100.0):
+            runner.flush_cache()
+            dataset = _dataset(2, output_length=4)
+            for index, req in enumerate(dataset):
+                req.custom_params["created_time"] = index * next_arrival
+                req.extra_args["bootstrap_room"] = index
+            runner.benchmark(BenchmarkConfig(ignore_request_timestamp=False), dataset)
+            prefill = {stat["rid"]: stat for stat in runner.get_prefill_request_stats()}
+            combined = {stat["rid"]: stat for stat in runner.get_request_stats()}
+            completions.append(
+                (
+                    prefill["pd-0"]["last_event_time"],
+                    combined["pd-0"]["last_event_time"],
+                )
+            )
+        assert completions[0] == pytest.approx(completions[1])
+        assert completions[0][1] < 1.0
+    finally:
+        runner.shutdown()
+
+
 def test_pd_prefill_complete_sends_each_prompt_once_after_prefill(sim_config, tmp_path):
     from benchmark.simulator.pd_bench_runner import (
         PDDisaggBenchmarkRunner,

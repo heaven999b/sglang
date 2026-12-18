@@ -1526,32 +1526,54 @@ def test_pd_instances_share_one_allocation_policy(monkeypatch):
     assert default.decode_allocation_policy == "early"
 
 
-def test_simultaneous_arrivals_keep_their_receive_order(monkeypatch):
+@pytest.fixture
+def offline_dispatcher(monkeypatch):
     from sglang_simulator.simulation.sglang import scheduler
     from sglang_simulator.simulation.types import SimulationMode
 
     class TokenizedGenerateReqInput:
-        def __init__(self, rid, created_time):
-            simulation = {"total_request": 4, "created_time": created_time}
+        def __init__(self, rid, created_time, total):
+            simulation = {"total_request": total, "created_time": created_time}
             self.rid = rid
             self.sampling_params = SimpleNamespace(
                 custom_params={"simulation": simulation}
             )
 
-    # A coarse clock returns the same tick for requests received back to back.
-    monkeypatch.setattr(scheduler.time, "time_ns", lambda: 0)
     monkeypatch.setattr(scheduler.ReqDispatcher, "_instance", None)
     monkeypatch.setattr(scheduler.ReqDispatcher, "_initialized", False)
     dispatcher = scheduler.ReqDispatcher(SimulationMode.OFFLINE)
-    dispatcher.add(
-        [
-            TokenizedGenerateReqInput(rid, created_time)
-            for rid, created_time in [("c", 1.0), ("a", 0.0), ("b", 0.0), ("d", 1.0)]
-        ]
-    )
+
+    def add(arrivals, total):
+        dispatcher.add(
+            [TokenizedGenerateReqInput(rid, at, total) for rid, at in arrivals]
+        )
+
+    return dispatcher, add
+
+
+def test_simultaneous_arrivals_keep_their_receive_order(
+    monkeypatch, offline_dispatcher
+):
+    from sglang_simulator.simulation.sglang import scheduler
+
+    # A coarse clock returns the same tick for requests received back to back.
+    monkeypatch.setattr(scheduler.time, "time_ns", lambda: 0)
+    dispatcher, add = offline_dispatcher
+    add([("c", 1.0), ("a", 0.0), ("b", 0.0), ("d", 1.0)], total=4)
     queue = dispatcher.future_queue
     order = [scheduler.heapq.heappop(queue)[2].rid for _ in range(4)]
     assert order == ["a", "b", "c", "d"]
+
+
+def test_no_arrival_is_next_until_every_request_is_received(offline_dispatcher):
+    dispatcher, add = offline_dispatcher
+    add([("late", 5.0), ("later", 6.0)], total=3)
+    # An idle scheduler would move its clock to 5 s and replay "first" late.
+    assert not dispatcher.has_next()
+    assert dispatcher.dispatch() == []
+    add([("first", 1.0)], total=3)
+    assert dispatcher.has_next()
+    assert dispatcher.next_req_from_future_ts() == 1.0
 
 
 def test_decode_requests_forward_both_transfer_waits(monkeypatch):
