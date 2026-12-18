@@ -762,10 +762,22 @@ class C_DecodeTransferQueueHook(BaseHook):
                     simulation = custom.get("simulation") or {}
                     created = float(simulation.get("created_time", now))
                     # The first poll follows Decode's KV allocation. The plan
-                    # assumes it happens as soon as the policy allows; nothing
-                    # reaches Decode sooner than kv_xfer_after_alloc_s after it.
-                    done = max(
+                    # (kv_xfer_visible_s) assumes it happens at created_time.
+                    # After a late one, the KV arrives at the first
+                    # kv_xfer_late_steps entry, (latest allocation, arrival),
+                    # that still applies, else kv_xfer_after_alloc_s later.
+                    arrival = next(
+                        (
+                            created + step_arrival
+                            for latest, step_arrival in simulation.get(
+                                "kv_xfer_late_steps", ()
+                            )
+                            if now - created <= latest
+                        ),
                         now + float(simulation.get("kv_xfer_after_alloc_s", 0.0)),
+                    )
+                    done = max(
+                        arrival,
                         created + float(simulation.get("kv_xfer_visible_s", 0.0)),
                     )
                     if "created_time" in simulation:

@@ -34,6 +34,9 @@ from sglang.srt.utils.common import temp_set_env  # noqa: E402
 
 logger = get_logger("sglang_simulator")
 
+# Set by the PD runner for the decode pass; Decode's transfer gate reads them.
+KV_WAIT_KEYS = ("kv_xfer_visible_s", "kv_xfer_late_steps", "kv_xfer_after_alloc_s")
+
 
 async def _gather_with_cleanup(*awaitables):
     """Cancel and drain sibling tasks before propagating a failure or cancellation."""
@@ -108,8 +111,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 "total_request": len(dataset),  # Include the warmup requests.
                 "created_time": created_time,
             }
-            # The PD runner sets these on the decode pass; Decode waits for them.
-            for key in ("kv_xfer_visible_s", "kv_xfer_after_alloc_s"):
+            for key in KV_WAIT_KEYS:
                 if key in req.custom_params:
                     simulation_params[key] = req.custom_params[key]
 

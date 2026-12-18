@@ -29,6 +29,7 @@ from sglang_simulator.simulation.utils import calc_metrics
 from sglang_simulator.utils.logger import get_logger
 
 from benchmark.simulator.bench_runner import (
+    KV_WAIT_KEYS,
     SGLANG_SIMULATOR_OUTPUT_DIR,
     SGLangBenchmarkRunner,
     _gather_with_cleanup,
@@ -462,12 +463,16 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 continue
             start = self._decode_start(stat)
             early_s = float(stat["last_event_time"]) - start
-            after_alloc = self._after_allocation_s(stat, self.transfers.get(rid))
+            late_steps, after_alloc = self._late_allocation(
+                stat, self.transfers.get(rid)
+            )
             req.custom_params["created_time"] = start
             if early_s > 0:
                 req.custom_params["kv_xfer_visible_s"] = early_s + (
                     req.custom_params.get("kv_xfer_visible_s", 0.0)
                 )
+            if late_steps:
+                req.custom_params["kv_xfer_late_steps"] = late_steps
             if after_alloc:
                 req.custom_params["kv_xfer_after_alloc_s"] = after_alloc
             ready.append(req)
@@ -482,28 +487,40 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 return float(prefill_stat["queue_end"])
         return float(prefill_stat["last_event_time"])
 
-    def _after_allocation_s(self, prefill_stat: dict, transfer) -> float:
-        """The least time from Decode's allocation to the KV's arrival.
+    def _late_allocation(
+        self, prefill_stat: dict, transfer
+    ) -> tuple[list[tuple[float, float]], float]:
+        """When the KV arrives if Decode allocates later than the plan assumes.
 
-        It matters only when Decode allocates late; an allocation on time never
-        beats the planned transfer.
+        Returns ``(latest allocation, arrival)`` steps, both counted from Decode's
+        start of the request, and the time from an allocation past them all to the
+        arrival. An allocation on time never delays the planned transfer.
         """
         policy = self.decode_allocation_policy
         visible = 0.0 if transfer is None else transfer.visible_s
         if policy == "prefill_complete":
-            return visible
+            return [], visible
         if not self.model_decode_reservation:
-            return 0.0
+            return [], 0.0
         if policy == "early":
             # Prefill does not start a request before Decode has allocated.
             service = prefill_stat["last_event_time"] - prefill_stat["queue_end"]
-            return service + visible
+            return [], service + visible
         # prefill_start: prefill runs on regardless and sends what it has.
         if transfer is None:
-            return 0.0
+            return [], 0.0
         kv_cfg = ConfigManager.get_kv_transfer_config()
-        handoff = float(kv_cfg.get("bootstrap_alpha_s", 0.0)) + transfer.send_s
-        return handoff * kv_cfg.get("visible_scale", 1.0)
+        bootstrap_s = float(kv_cfg.get("bootstrap_alpha_s", 0.0))
+        scale = kv_cfg.get("visible_scale", 1.0)
+        start, end = prefill_stat["queue_end"], prefill_stat["last_event_time"]
+        steps = [
+            (
+                max(0.0, latest - bootstrap_s - start),
+                end + (arrival - end) * scale - start,
+            )
+            for latest, arrival in transfer.late.steps
+        ]
+        return steps, (bootstrap_s + transfer.late.after_s) * scale
 
     def _run_pass(
         self,
@@ -623,8 +640,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 }
                 for req, arrival in zip(dataset, arrivals):
                     req.custom_params["created_time"] = arrival
-                    req.custom_params.pop("kv_xfer_visible_s", None)
-                    req.custom_params.pop("kv_xfer_after_alloc_s", None)
+                    for key in KV_WAIT_KEYS:
+                        req.custom_params.pop(key, None)
                 self.flush_cache()
             previous = self.routes
             self.route_requests(dataset, end_times)
