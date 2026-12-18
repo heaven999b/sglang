@@ -670,11 +670,11 @@ runner = PDDisaggBenchmarkRunner(
 )
 ```
 
-| Policy | Decode starts a request at | After a late allocation, KV arrives no sooner than |
+| Policy | Decode starts a request at | If decode allocates late, KV arrives |
 |---|---|---|
-| `early` | its arrival | its own prefill time plus the visible transfer, since prefill waits for decode |
-| `prefill_start` | the moment prefill first schedules it | `bootstrap_alpha_s` plus the full send, since prefill runs on |
-| `prefill_complete` | its prefill end | the full planned handoff |
+| `early` | its arrival | its own prefill time plus the visible transfer later, since prefill waits for decode |
+| `prefill_start` | the moment prefill first schedules it | as if the bootstrap had started then: prefill runs on, and chunks it finishes meanwhile join a later send |
+| `prefill_complete` | its prefill end | the full planned handoff later |
 
 The decode scheduler then allocates with its real admission limits, and the
 request keeps that KV until it runs and finishes. Each request statistic carries
@@ -686,8 +686,9 @@ from decode's own start, so with this option their TTFT includes time the
 request spent in prefill; use the top-level metrics to compare policies.
 
 `prefill_start` requires this option, because it differs from `early` only in
-when decode reserves KV. Prefill itself is not replanned: a late allocation
-delays its own request, not the requests queued behind it. `early` is modelled
+when decode reserves KV. Neither prefill nor other transfers are replanned: a
+late allocation delays its own request, not the requests queued behind it, and
+keeps the queueing delay of the planned transfer. `early` is modelled
 without optimistic prefill, and the runner rejects `optimistic_prefill_attempts`
 with it.
 

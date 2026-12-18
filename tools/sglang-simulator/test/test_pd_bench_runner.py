@@ -6,7 +6,7 @@ import os
 import random
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -23,6 +23,7 @@ from sglang_simulator.simulation.sglang.kv_waves import (
     PrefillChunk,
     RequestWaves,
     Wave,
+    late_bootstrap,
     plan_kv_transfers,
     resolve_wave_options,
     room_transfer_queue,
@@ -763,23 +764,33 @@ def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
 
 
 # The planned handoff ends 5 s after the decode-pass arrival (created_time 0).
+_LATE_STEPS = {
+    "kv_xfer_late_steps": [(1.0, 5.0), (4.0, 6.0)],
+    "kv_xfer_after_alloc_s": 2.0,
+}
+
+
 @pytest.mark.parametrize(
-    ("after_alloc", "allocated_at", "done"),
+    ("late", "allocated_at", "done"),
     [
         # No reservation model: the plan stands whenever Decode allocates.
-        (None, 4.0, 5.0),
+        ({}, 4.0, 5.0),
         # The KV needs 3 s after the allocation, which the plan may hide.
-        (3.0, 0.0, 5.0),
-        (3.0, 2.0, 5.0),
-        (3.0, 4.0, 7.0),
+        ({"kv_xfer_after_alloc_s": 3.0}, 0.0, 5.0),
+        ({"kv_xfer_after_alloc_s": 3.0}, 2.0, 5.0),
+        ({"kv_xfer_after_alloc_s": 3.0}, 4.0, 7.0),
         # prefill_complete: nothing is sent before the allocation.
-        (5.0, 0.0, 5.0),
-        (5.0, 2.0, 7.0),
+        ({"kv_xfer_after_alloc_s": 5.0}, 0.0, 5.0),
+        ({"kv_xfer_after_alloc_s": 5.0}, 2.0, 7.0),
+        # prefill_start: chunks end at 1 s and 4 s; a send starts with the next.
+        (_LATE_STEPS, 0.5, 5.0),
+        (_LATE_STEPS, 1.0, 5.0),
+        (_LATE_STEPS, 1.5, 6.0),
+        (_LATE_STEPS, 4.0, 6.0),
+        (_LATE_STEPS, 4.5, 6.5),
     ],
 )
-def test_transfer_gate_charges_a_late_allocation(
-    monkeypatch, after_alloc, allocated_at, done
-):
+def test_transfer_gate_charges_a_late_allocation(monkeypatch, late, allocated_at, done):
     polls = SimpleNamespace(Success=1, Transferring=2, Failed=0)
     module(monkeypatch, "sglang.srt.disaggregation.base.conn", KVPoll=polls)
     clock = [allocated_at]
@@ -799,9 +810,7 @@ def test_transfer_gate_charges_a_late_allocation(
         def _poll_with_staging(self):
             return [polls.Success]
 
-    simulation = {"created_time": 0, "kv_xfer_visible_s": 5}
-    if after_alloc is not None:
-        simulation["kv_xfer_after_alloc_s"] = after_alloc
+    simulation = {"created_time": 0, "kv_xfer_visible_s": 5, **late}
     stats = RequestStats(rid="r")
     monkeypatch.setattr(
         disaggregation.request_stats_manager, "get_req_stats", lambda rid: stats
@@ -1281,23 +1290,27 @@ def _decode_inputs(monkeypatch, policy, reservation, kv_config, stats=None):
 # Arrival 0, prefill from 0.25 to 1.0. Chunked sends leave 0.524 s visible after
 # prefill; the whole prompt takes 1.024 s.
 @pytest.mark.parametrize(
-    ("policy", "reservation", "created", "visible", "after_alloc"),
+    ("policy", "reservation", "created", "visible", "steps", "after_alloc"),
     [
-        ("early", False, 1.0, 0.524, None),
-        ("prefill_complete", False, 1.0, 1.024, 1.024),
+        ("early", False, 1.0, 0.524, None, None),
+        ("prefill_complete", False, 1.0, 1.024, None, 1.024),
         # Prefill waits for the allocation: 0.75 s of compute, then the tail.
-        ("early", True, 0.0, 1.524, 1.274),
-        # Prefill runs on: only the send has to follow a late allocation.
-        ("prefill_start", True, 0.25, 1.274, 1.024),
-        ("prefill_complete", True, 1.0, 1.024, 1.024),
+        ("early", True, 0.0, 1.524, None, 1.274),
+        # Prefill runs on. Past the first chunk, the whole prompt leaves at its end.
+        ("prefill_start", True, 0.25, 1.274, [(0.25, 1.274), (0.75, 1.774)], 1.024),
+        ("prefill_complete", True, 1.0, 1.024, None, 1.024),
     ],
 )
 def test_decode_starts_when_the_policy_lets_it_reserve_kv(
-    monkeypatch, policy, reservation, created, visible, after_alloc
+    monkeypatch, policy, reservation, created, visible, steps, after_alloc
 ):
     params = _decode_inputs(monkeypatch, policy, reservation, {"bandwidth_gbps": 1e-6})
     assert params["created_time"] == created
     assert params["kv_xfer_visible_s"] == pytest.approx(visible)
+    if steps is None:
+        assert "kv_xfer_late_steps" not in params
+    else:
+        assert params["kv_xfer_late_steps"] == [pytest.approx(step) for step in steps]
     if after_alloc is None:
         assert "kv_xfer_after_alloc_s" not in params
     else:
@@ -1308,6 +1321,10 @@ def test_reservation_scales_only_the_transfer_waits(monkeypatch):
     config = {"bandwidth_gbps": 1e-6, "visible_scale": 0.5, "bootstrap_alpha_s": 0.1}
     start = _decode_inputs(monkeypatch, "prefill_start", True, config)
     assert start["kv_xfer_visible_s"] == pytest.approx(0.75 + 0.5 * 0.524)
+    assert start["kv_xfer_late_steps"] == [
+        pytest.approx((0.15, 0.75 + 0.5 * 0.524)),
+        pytest.approx((0.65, 0.75 + 0.5 * 1.024)),
+    ]
     assert start["kv_xfer_after_alloc_s"] == pytest.approx(0.5 * (0.1 + 1.024))
     early = _decode_inputs(monkeypatch, "early", True, config)
     assert early["kv_xfer_visible_s"] == pytest.approx(1.0 + 0.5 * 0.524)
@@ -1354,8 +1371,87 @@ def test_an_allocation_on_time_never_delays_the_plan(monkeypatch, policy):
             "chunked_prefill": rng.random() < 0.8,
         }
         params = _decode_inputs(monkeypatch, policy, True, config, stats)
-        late = params.get("kv_xfer_after_alloc_s", 0.0) - params["kv_xfer_visible_s"]
-        assert late <= 1e-9, (policy, stats, config)
+        arrival = _arrival(params, 0.0)
+        assert arrival <= params["kv_xfer_visible_s"] + 1e-9, (policy, stats, config)
+
+
+def _arrival(params, waited):
+    """Decode's gate: the arrival if Decode allocates ``waited`` s after its start."""
+    for latest, arrival in params.get("kv_xfer_late_steps", ()):
+        if waited <= latest:
+            return arrival
+    return waited + params.get("kv_xfer_after_alloc_s", 0.0)
+
+
+def test_late_prefill_start_allocations_match_a_replay(monkeypatch):
+    """Allocating late gives the arrival that a plan bootstrapped then would give."""
+    rng = random.Random(1)
+    moved = 0
+    for _ in range(200):
+        chunks, t = [], rng.uniform(0, 1)
+        start = t
+        for index in range(rng.randint(1, 5)):
+            t += rng.uniform(0.01, 0.5)
+            chunks.append({"t": t, "extend_end": 256 * (index + 1)})
+        stat = {
+            "created_time": 0.0,
+            "queue_end": start,
+            "input_length": 256 * len(chunks),
+            "last_event_time": t,
+            "kv_prefill_chunks": chunks,
+        }
+        config = {
+            "bandwidth_gbps": 10 ** rng.uniform(-6.5, -5),
+            "alpha_us": 1000,
+            "bootstrap_alpha_s": rng.choice([0.0, 0.1]),
+        }
+        params = _decode_inputs(
+            monkeypatch, "prefill_start", True, config, {"r0": stat}
+        )
+        waited = rng.uniform(0, 1.5 * (t - start))
+        # The same prefill, had it first been scheduled when Decode allocated.
+        replay = {"r0": {**stat, "queue_end": start + waited}}
+        late = _decode_inputs(monkeypatch, "prefill_start", True, config, replay)
+        if start + waited <= t:
+            expected = waited + late["kv_xfer_visible_s"]
+        else:
+            send = 0.001 + 512 * len(chunks) / (config["bandwidth_gbps"] * 1e9)
+            expected = waited + config["bootstrap_alpha_s"] + send
+        assert _arrival(params, waited) == pytest.approx(expected)
+        moved += expected > params["kv_xfer_visible_s"] + 1e-6
+    assert moved > 50
+
+
+def test_late_allocation_keeps_the_delay_other_transfers_added():
+    chunks = [PrefillChunk(0.5, 256), PrefillChunk(1.0, 512)]
+    options = resolve_wave_options(
+        {}, **LAYOUT, decode_allocation_policy="prefill_start"
+    )
+    estimator = KVTransferEstimator({"bandwidth_gbps": 1e-6})
+    waves = waves_from_chunks(
+        chunks,
+        req_id="r",
+        created_time=0.0,
+        input_length=512,
+        options=options,
+        prefill_start=0.25,
+    )
+    item = RequestWaves("r", waves, prefill_end=1.0)
+    planned = schedule_transfers({0: [item]}, estimator)["r"]
+    for delay in (0.0, 2.0):
+        late = late_bootstrap(
+            chunks,
+            replace(planned, last_done=planned.last_done + delay),
+            estimator,
+            prefill_start=0.25,
+            input_length=512,
+            options=options,
+        )
+        assert late.steps == [
+            pytest.approx((0.5, 1.524 + delay)),
+            pytest.approx((1.0, 2.024 + delay)),
+        ]
+        assert late.after_s == pytest.approx(1.024 + delay)
 
 
 def test_prefill_start_needs_the_reservation_model(monkeypatch):
@@ -1576,7 +1672,7 @@ def test_no_arrival_is_next_until_every_request_is_received(offline_dispatcher):
     assert dispatcher.next_req_from_future_ts() == 1.0
 
 
-def test_decode_requests_forward_both_transfer_waits(monkeypatch):
+def test_decode_requests_forward_the_transfer_waits(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
     from benchmark.simulator.bench_runner import SGLangBenchmarkRunner
 
@@ -1588,6 +1684,7 @@ def test_decode_requests_forward_both_transfer_waits(monkeypatch):
         custom_params={
             "created_time": 2.0,
             "kv_xfer_visible_s": 0.5,
+            "kv_xfer_late_steps": [(0.1, 0.6)],
             "kv_xfer_after_alloc_s": 0.25,
         },
     )
@@ -1596,6 +1693,7 @@ def test_decode_requests_forward_both_transfer_waits(monkeypatch):
         "total_request": 1,
         "created_time": 2.0,
         "kv_xfer_visible_s": 0.5,
+        "kv_xfer_late_steps": [(0.1, 0.6)],
         "kv_xfer_after_alloc_s": 0.25,
     }
 

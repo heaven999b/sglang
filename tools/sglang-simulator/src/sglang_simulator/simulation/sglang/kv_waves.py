@@ -4,16 +4,16 @@ Under the ``early`` decode allocation policy, every chunk that finishes after
 the Decode bootstrap becomes one page-aligned wave, as ``send_kv_chunk`` sends
 it. ``prefill_start`` does the same, but its bootstrap begins when prefill first
 schedules the request. Under ``prefill_complete``, the whole prompt is one wave
-sent after prefill ends. Waves of one request are serial; waves of different requests share
-``max_inflight_waves`` FIFO slots on their transfer queue, and queues share the
-bandwidth of the nodes they send from and to.
+sent after prefill ends. Waves of one request are serial; waves of different
+requests share ``max_inflight_waves`` FIFO slots on their transfer queue, and
+queues share the bandwidth of the nodes they send from and to.
 """
 
 from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Hashable, Iterable, Mapping, Optional, Sequence
 
 from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
@@ -106,6 +106,19 @@ class RequestWaves:
 
 
 @dataclass(frozen=True)
+class LateBootstrap:
+    """KV arrival if the Decode bootstrap completes later than the plan assumes.
+
+    The first of ``steps``, ``(latest bootstrap completion, KV arrival)``, whose
+    bound holds applies. Past them all prefill has ended, and the KV arrives
+    ``after_s`` after the bootstrap.
+    """
+
+    steps: list[tuple[float, float]]
+    after_s: float
+
+
+@dataclass(frozen=True)
 class ScheduledTransfer:
     req_id: str
     first_start: float
@@ -114,6 +127,8 @@ class ScheduledTransfer:
     excursion_s: float
     visible_s: float
     wave_tokens: list[int]
+    # Set only under ``prefill_start``, where prefill runs on while Decode is late.
+    late: Optional[LateBootstrap] = None
 
     @property
     def send_s(self) -> float:
@@ -146,6 +161,37 @@ def waves_from_chunks(
     """
     if not chunks or input_length <= 0:
         return []
+    bootstrap_start = created_time
+    if options.decode_allocation_policy == "prefill_start":
+        if prefill_start is None:
+            raise ValueError(f"Request {req_id!r} has no prefill start time")
+        bootstrap_start = prefill_start
+    elif options.decode_allocation_policy == "prefill_complete":
+        # Prefill signals readiness after its final chunk; Decode then allocates
+        # and returns destinations, so the whole prompt leaves in one send after
+        # that handshake, with no overlap between chunked prefill and transfer.
+        chunks = chunks[-1:]
+        bootstrap_start = chunks[-1].t
+    return _waves_after_bootstrap(
+        chunks,
+        bootstrap_start + options.bootstrap_alpha_s,
+        req_id=req_id,
+        input_length=input_length,
+        options=options,
+    )
+
+
+def _waves_after_bootstrap(
+    chunks: Sequence[PrefillChunk],
+    bootstrap_done: float,
+    *,
+    req_id: str,
+    input_length: int,
+    options: WaveOptions,
+) -> list[Wave]:
+    """Chunks done before the Decode bootstrap are merged into the next send; a
+    prefill that finishes first sends everything once the bootstrap is done.
+    """
     page_size = options.page_size
 
     def wave(index: int, emit: float, start: int, end: int) -> Wave:
@@ -154,20 +200,6 @@ def waves_from_chunks(
         nbytes = round(pages * page_size * options.bytes_per_token)
         return Wave(req_id, index, emit, end - start, nbytes)
 
-    if options.decode_allocation_policy == "prefill_complete":
-        # Prefill signals readiness after its final chunk; Decode then allocates
-        # and returns destinations, so the whole prompt leaves in one send after
-        # that handshake, with no overlap between chunked prefill and transfer.
-        return [wave(0, chunks[-1].t + options.bootstrap_alpha_s, 0, input_length)]
-
-    # Chunks done before the Decode bootstrap are merged into the next send; a
-    # prefill that finishes first sends everything once the bootstrap is done.
-    bootstrap_start = created_time
-    if options.decode_allocation_policy == "prefill_start":
-        if prefill_start is None:
-            raise ValueError(f"Request {req_id!r} has no prefill start time")
-        bootstrap_start = prefill_start
-    bootstrap_done = bootstrap_start + options.bootstrap_alpha_s
     last_emit = max(chunks[-1].t, bootstrap_done)
     if not options.enabled:
         return [wave(0, last_emit, 0, input_length)]
@@ -184,6 +216,46 @@ def waves_from_chunks(
             sent = end
     waves.append(wave(len(waves), last_emit, sent, input_length))
     return waves
+
+
+def late_bootstrap(
+    chunks: Sequence[PrefillChunk],
+    planned: ScheduledTransfer,
+    estimator: KVTransferEstimator,
+    *,
+    prefill_start: float,
+    input_length: int,
+    options: WaveOptions,
+) -> LateBootstrap:
+    """Replay ``planned`` for a Decode that allocates after ``prefill_start``.
+
+    Chunks that finish meanwhile join a later send. Other requests are not
+    replanned: the delay they and excursions added to the plan is kept.
+    """
+
+    def arrival(chunks: Sequence[PrefillChunk], bootstrap_done: float) -> float:
+        done = 0.0
+        for wave in _waves_after_bootstrap(
+            chunks,
+            bootstrap_done,
+            req_id=planned.req_id,
+            input_length=input_length,
+            options=options,
+        ):
+            done = max(done, wave.emit) + estimator.est_service_dur(wave.nbytes)
+        return done
+
+    on_time = prefill_start + options.bootstrap_alpha_s
+    delay = max(0.0, planned.last_done - arrival(chunks, on_time))
+    prefill_end = chunks[-1].t
+    return LateBootstrap(
+        steps=[
+            (chunk.t, arrival(chunks, chunk.t) + delay)
+            for chunk in chunks
+            if chunk.t >= on_time
+        ],
+        after_s=arrival(chunks[-1:], prefill_end) - prefill_end + delay,
+    )
 
 
 @dataclass
@@ -406,4 +478,16 @@ def plan_kv_transfers(
         max_inflight_waves=config.get("max_inflight_waves", DEFAULT_MAX_INFLIGHT_WAVES),
         visible_scale=config.get("visible_scale", 1.0),
     )
+    if decode_allocation_policy == "prefill_start":
+        for req_id, transfer in transfers.items():
+            stat = prefill_stats[req_id]
+            late = late_bootstrap(
+                [PrefillChunk(**chunk) for chunk in stat["kv_prefill_chunks"]],
+                transfer,
+                estimator,
+                prefill_start=stat["queue_end"],
+                input_length=stat["input_length"],
+                options=options[routes[req_id][0]],
+            )
+            transfers[req_id] = replace(transfer, late=late)
     return KVTransferPlan(transfers, estimator, len(queues))
